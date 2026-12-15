@@ -9,18 +9,9 @@ import { validateAtomicSql, getApprovedSqlRelationships, type SqlRelationship, t
 const MAX_RESULT_ROWS = 100;
 const MAX_RESULT_BYTES = 100_000;
 const QUERY_TIMEOUT_MS = 15_000;
-const trustedDatabaseTargets = new Set(['localhost:5432/atomic_ai_test', '127.0.0.1:5432/atomic_ai_test', '[::1]:5432/atomic_ai_test']);
 const allowedRelations = new Set<string>(ATOMIC_SQL_RELATIONS);
-
-export function validateAtomicSqlDatabaseTarget(connectionString: string) {
-  let database: URL;
-  try { database = new URL(connectionString); } catch { throw new Error('ATOMIC_SQL_DATABASE_URL_INVALID'); }
-  if (!['postgres:', 'postgresql:'].includes(database.protocol)) throw new Error('ATOMIC_SQL_DATABASE_URL_MUST_USE_POSTGRES');
-  const target = `${database.hostname.toLowerCase()}:${database.port || '5432'}${database.pathname}`;
-  if (!trustedDatabaseTargets.has(target)) throw new Error('ATOMIC_SQL_DATABASE_TARGET_NOT_ALLOWLISTED');
-  database.searchParams.delete('schema');
-  return database;
-}
+export { validateAtomicSqlDatabaseTarget } from './atomic-database-target.js';
+import { validateAtomicSqlDatabaseTarget } from './atomic-database-target.js';
 
 export async function assertRestrictedAtomicSqlDatabaseRole(connectionString: string, expectedDatabase: string) {
   const pool = new Pool({ connectionString, connectionTimeoutMillis: 3000, statement_timeout: 5000, max: 1 });
@@ -68,9 +59,13 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
 
   async onModuleInit() {
     if (!config.semanticDatabaseUrl) return;
-    if (process.env.NODE_ENV === 'production') throw new Error('SEMANTIC_ANALYTICS_PRODUCTION_DISABLED');
-    const target = validateAtomicSqlDatabaseTarget(config.semanticDatabaseUrl);
-    await assertRestrictedAtomicSqlDatabaseRole(target.toString(), 'atomic_ai_test');
+    const production = process.env.NODE_ENV === 'production';
+    const target = validateAtomicSqlDatabaseTarget(config.semanticDatabaseUrl, {
+      production, enabled: config.semanticProductionEnabled,
+      allowedTarget: config.semanticAllowedTarget,
+      expectedDatabase: config.semanticExpectedDatabase,
+    });
+    await assertRestrictedAtomicSqlDatabaseRole(target.toString(), target.pathname.slice(1));
     const prisma = new PrismaClient({ datasources: { db: { url: target.toString() } } });
     try {
       const versionRows = await prisma.$queryRawUnsafe<Array<{ version: number }>>('SELECT current_setting(\'server_version_num\')::int AS version');

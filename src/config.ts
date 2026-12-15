@@ -23,6 +23,9 @@ export const config = {
   port: Number(process.env.PORT || 3220),
   apiHost: process.env.API_HOST || '127.0.0.1',
   databaseUrl: process.env.DATABASE_URL || 'postgres://sitepilot:sitepilot@localhost:5444/sitepilot',
+  semanticProductionEnabled: process.env.ATOMIC_SEMANTIC_PRODUCTION_ENABLED === 'true',
+  semanticAllowedTarget: process.env.ATOMIC_SEMANTIC_ALLOWED_TARGET?.trim(),
+  semanticExpectedDatabase: process.env.ATOMIC_SEMANTIC_EXPECTED_DATABASE?.trim(),
   semanticDatabaseUrl: process.env.ATOMIC_SEMANTIC_DATABASE_URL,
   // Company knowledge uses one existing canonical workspace. DEV_TENANT_ID
   // remains a backwards-compatible local fallback only.

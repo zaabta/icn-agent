@@ -25,10 +25,17 @@ flock -n 9 || {
 
 echo "=== Preparing application ==="
 
-mkdir -p "$APP_DIR"
-
-git archive HEAD | tar -x -C "$APP_DIR"
-
+# Extract into an empty directory; never overlay deleted source files.
+RELEASE_DIR=$(mktemp -d /opt/icnai/release.XXXXXXXX)
+trap 'rm -rf -- "$RELEASE_DIR"' EXIT
+git archive HEAD | tar -x -C "$RELEASE_DIR"
+BACKUP_DIR="${APP_DIR}.previous.$(date +%s)"
+if [ -e "$APP_DIR" ]; then mv -- "$APP_DIR" "$BACKUP_DIR"; fi
+if ! mv -- "$RELEASE_DIR" "$APP_DIR"; then
+  if [ -e "$BACKUP_DIR" ]; then mv -- "$BACKUP_DIR" "$APP_DIR"; fi
+  exit 1
+fi
+trap - EXIT
 cd "$APP_DIR"
 
 compose() {
