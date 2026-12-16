@@ -11,7 +11,10 @@ export function evaluateLocalMeasure(state: State, plan: Plan, preparedCount: nu
   if (state.route !== 'workspace' || plan.operation !== 'respond') return skip('not_workspace_response');
   if (!local) return skip('not_selected');
   if (plan.evidenceAssessment?.status !== 'sufficient' || !plan.evidenceAssessment.evidenceIds.includes(local.evidenceId)) return skip('assessment');
-  if (state.toolResults.length !== 1 || preparedCount !== 1 || local.evidenceId !== 'T1' || ('from' in local && (local.rowIndex !== 0 || local.from === local.to))) return skip('selection');
+  if (state.toolResults.length !== 1) return skip('raw_selection_count');
+  if (preparedCount !== 1) return skip('prepared_selection_count');
+  if (local.evidenceId !== 'T1') return skip('selection_id');
+  if ('from' in local && (local.rowIndex !== 0 || local.from === local.to)) return skip('pair_selection');
   const entry = state.toolResults[0];
   if (entry.name !== 'sql_analytics') return skip('tool');
   if (entry.scope?.tenantId !== state.principal.tenantId || entry.scope?.userId !== state.principal.userId) return skip('scope');
