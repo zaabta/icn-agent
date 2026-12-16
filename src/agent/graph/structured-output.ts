@@ -21,6 +21,19 @@ function diagnostic(value: unknown) {
 
 // Fixed developer-authored guidance only; never forward arbitrary validation messages or values.
 const recoveryGuidance: Readonly<Record<string, string>> = Object.freeze({
+  local_measure_invalid: 'Select localMeasure only for workspace respond with sufficient evidence, exactly one eligible matching evidence ID, and no allRows. Otherwise retrieve authorized evidence or omit localMeasure.',
+  scope_required: 'For initial workspace operations other than clarify, provide scopeResolution and a complete nonempty resolvedRequest.',
+  scope_dimensions_invalid: 'Use unique dimension names. Removed dimensions must not remain active and require relation change.',
+  changed_scope_requires_retrieval: 'For changed scope without current results or a valid localMeasure, select authorized retrieval rather than respond.',
+  sql_task_mismatch: 'Set args.task to exactly the same complete string as resolvedRequest for sql_analytics.',
+  missing_scope_requires_clarify: 'If essential information is missing, select clarify with nonempty missingFields and a concise reply, omitting toolId, args, steps, query, localMeasure and allRows. If no essential information is missing, omit missingFields and select the appropriate operation.',
+  followup_scope_required: 'Provide a self-contained resolvedRequest preserving applicable inherited scope.',
+  clarify_has_execution_fields: 'For clarify omit toolId, args, steps, query, localMeasure and allRows; include reply and nonempty missingFields.',
+  clarify_reply_required: 'For clarify provide a concise nonempty reply asking the essential unresolved question and nonempty missingFields.',
+  clarify_missing_fields_required: 'For clarify include missingFields with one or more essential unresolved choices and a concise reply. If no essential choice is unresolved, select the appropriate non-clarify operation and omit missingFields.',
+  pending_disposition_required: 'Classify the pending clarification as resume or new_request according to the latest user intent.',
+  resume_request_required: 'When resuming a pending intent with tools, provide the complete resolvedRequest.',
+  scope_continuity_invalid: 'Preserve unchanged prior scope dimensions and values; declare explicit changes and removals. Use new only for unrelated requests.',
   assessment_not_sufficient: 'Do not respond with workspace facts without sufficient evidence. Select an authorized retrieval action or clarify essential ambiguity.',
   assessment_empty: 'No evidence was selected. Retrieve relevant evidence using an authorized tool; do not invent evidence IDs.',
   assessment_ineligible: 'Selected evidence is not eligible. Retrieve relevant authorized evidence; do not reuse rejected IDs.',

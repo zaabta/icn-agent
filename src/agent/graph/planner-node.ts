@@ -283,52 +283,52 @@ export function createPlannerNode(deps: {
         candidate.evidenceAssessment?.status !== 'sufficient' || candidate.evidenceAssessment.evidenceIds.length !== 1 ||
         !candidate.evidenceAssessment.evidenceIds.includes(candidate.localMeasure.evidenceId) ||
         !eligibleEvidenceIds.has(candidate.localMeasure.evidenceId))) {
-        ctx.addIssue({ code: 'custom', path: ['localMeasure'], message: 'Select exactly one eligible complete evidence result for local calculation.' });
+        ctx.addIssue({ code: 'custom', path: ['localMeasure'], params: { recoveryCode: 'local_measure_invalid' }, message: 'Select exactly one eligible complete evidence result for local calculation.' });
       }
       if (initialDecision && candidate.route === 'workspace' && candidate.operation !== 'clarify') {
         const scope = candidate.scopeResolution;
         if (!scope || !candidate.resolvedRequest?.trim()) {
-          ctx.addIssue({ code: 'custom', path: ['scopeResolution'], message: 'Provide complete effective scope and resolvedRequest.' });
+          ctx.addIssue({ code: 'custom', path: ['scopeResolution'], params: { recoveryCode: 'scope_required' }, message: 'Provide complete effective scope and resolvedRequest.' });
         } else {
           const continuityIssue = scopeContinuity(previousScope && JSON.stringify(previousScope) === JSON.stringify(protectedPreviousScope) ? previousScope : undefined, scope);
-          if (continuityIssue) ctx.addIssue({ code: 'custom', path: ['scopeResolution'], message: continuityIssue });
+          if (continuityIssue) ctx.addIssue({ code: 'custom', path: ['scopeResolution'], params: { recoveryCode: 'scope_continuity_invalid' }, message: continuityIssue });
           const names = scope.constraints.map(item => item.dimension.toLowerCase());
           const removed = scope.removedDimensions.map(item => item.toLowerCase());
           if (new Set(names).size !== names.length || new Set(removed).size !== removed.length || removed.some(name => names.includes(name)) || (scope.relation !== 'change' && removed.length)) {
-            ctx.addIssue({ code: 'custom', path: ['scopeResolution'], message: 'Scope dimensions must be unique; removed dimensions cannot remain active.' });
+            ctx.addIssue({ code: 'custom', path: ['scopeResolution'], params: { recoveryCode: 'scope_dimensions_invalid' }, message: 'Scope dimensions must be unique; removed dimensions cannot remain active.' });
           }
           if (scope.relation === 'change' && candidate.operation === 'respond' && !state.currentToolResults?.length && !candidate.localMeasure) {
-            ctx.addIssue({ code: 'custom', path: ['operation'], message: 'Retrieve new evidence for changed scope before responding.' });
+            ctx.addIssue({ code: 'custom', path: ['operation'], params: { recoveryCode: 'changed_scope_requires_retrieval' }, message: 'Retrieve new evidence for changed scope before responding.' });
           }
         }
         if (candidate.operation === 'registered_tool' && candidate.toolId === 'sql_analytics' && candidate.args?.task !== candidate.resolvedRequest) {
-          ctx.addIssue({ code: 'custom', path: ['args', 'task'], message: 'SQL task must exactly match the complete resolvedRequest.' });
+          ctx.addIssue({ code: 'custom', path: ['args', 'task'], params: { recoveryCode: 'sql_task_mismatch' }, message: 'SQL task must exactly match the complete resolvedRequest.' });
         }
       }
       if (candidate.operation !== 'clarify' && candidate.missingFields?.length) {
-        ctx.addIssue({ code: 'custom', path: ['operation'], message: 'Essential unresolved scope requires clarify before execution.' });
+        ctx.addIssue({ code: 'custom', path: ['operation'], params: { recoveryCode: 'missing_scope_requires_clarify' }, message: 'Essential unresolved scope requires clarify before execution.' });
       }
       if (candidate.route === 'workspace' && candidate.contextRelevant &&
         ['retrieve', 'registered_tool', 'sequence', 'respond'].includes(candidate.operation) &&
         !candidate.resolvedRequest?.trim()) {
-        ctx.addIssue({ code: 'custom', path: ['resolvedRequest'], message: 'Resolve the follow-up into a self-contained request with inherited scope before using tools or evidence.' });
+        ctx.addIssue({ code: 'custom', path: ['resolvedRequest'], params: { recoveryCode: 'followup_scope_required' }, message: 'Resolve the follow-up into a self-contained request with inherited scope before using tools or evidence.' });
       }
       if (candidate.operation === 'clarify') {
         if (candidate.toolId || candidate.args || candidate.steps || candidate.query || candidate.localMeasure || candidate.allRows)
-          ctx.addIssue({ code: 'custom', path: ['operation'], message: 'Clarification must not select tools or calculations.' });
-        if (!candidate.reply?.trim()) ctx.addIssue({ code: 'custom', path: ['reply'], message: 'Provide a concise clarification question.' });
-        if (!candidate.missingFields?.length) ctx.addIssue({ code: 'custom', path: ['missingFields'], message: 'Identify the essential unresolved choice.' });
+          ctx.addIssue({ code: 'custom', path: ['operation'], params: { recoveryCode: 'clarify_has_execution_fields' }, message: 'Clarification must not select tools or calculations.' });
+        if (!candidate.reply?.trim()) ctx.addIssue({ code: 'custom', path: ['reply'], params: { recoveryCode: 'clarify_reply_required' }, message: 'Provide a concise clarification question.' });
+        if (!candidate.missingFields?.length) ctx.addIssue({ code: 'custom', path: ['missingFields'], params: { recoveryCode: 'clarify_missing_fields_required' }, message: 'Identify the essential unresolved choice.' });
       }
       if (state.pendingToolCall?.kind !== 'intent') return;
       if (!candidate.pendingDisposition) {
         ctx.addIssue({ code: 'custom', path: ['pendingDisposition'],
-          message: 'Choose resume or new_request for the pending clarification.' });
+          params: { recoveryCode: 'pending_disposition_required' }, message: 'Choose resume or new_request for the pending clarification.' });
       }
       if (candidate.pendingDisposition === 'resume' &&
         ['retrieve', 'registered_tool', 'sequence'].includes(candidate.operation) &&
         !candidate.resolvedRequest?.trim()) {
         ctx.addIssue({ code: 'custom', path: ['resolvedRequest'],
-          message: 'Provide the complete resolved request before selecting tools.' });
+          params: { recoveryCode: 'resume_request_required' }, message: 'Provide the complete resolved request before selecting tools.' });
       }
     });
     const startedAt = performance.now();
@@ -337,7 +337,7 @@ export function createPlannerNode(deps: {
       validated = await invokeStructuredOutput({
         node: initialDecision ? 'router' : 'planner', schemaName: 'planSchema', schema: validationSchema,
         runtime, requestId: state.requestId,
-        messages: [new SystemMessage(PLANNER_SYSTEM_PROMPT), new HumanMessage(`${assessmentPrompt}\n${scopePrompt}`)],
+        messages: [new SystemMessage(`${PLANNER_SYSTEM_PROMPT}\nOutput contract: clarify requires a nonempty reply and nonempty missingFields, and must omit toolId, args, steps, query, localMeasure and allRows. Every other operation must omit missingFields. Missing evidence is not missing user intent.`), new HumanMessage(`${assessmentPrompt}\n${scopePrompt}`)],
         beforeAttempt: state.consumeLlmCall,
         invoke: (messages) => deps.privacy.invoke(model, messages, { signal: state.signal }, initialDecision ? 'router' : 'planner', runtime),
       });
