@@ -69,7 +69,7 @@ export async function runAtomicSqlQuestion(input: {
   const trustedMetadata = { schema: schemaMetadata, capabilities: capabilitiesMetadata, metricUnits: metricUnitsMetadata, businessContext: ATOMIC_SQL_BUSINESS_CONTEXT };
   const sharedSqlContext = `Capabilities: ${capabilitiesMetadata}\nMetric units: ${metricUnitsMetadata}\nSchema: ${schemaMetadata}\nBusiness metadata: ${ATOMIC_SQL_BUSINESS_CONTEXT}`;
   const resultLimitPolicy = `The mandatory outer LIMIT is an execution safety cap, not a user-requested ranking. For unbounded lists and grouped results use the maximum allowed outer LIMIT (${capabilities.maxRows}); do not add inner limits, offsets or rank filters unless required by the request. For an explicitly bounded request use the requested bound up to the safety cap and order rankings by the requested measure. Never reduce a complete aggregation's input rows to satisfy the output cap. A safety-capped query can be semantically valid; actual completeness is determined after execution.`;
-  const generationContract = 'The question is the resolved analytical task. The originalRequest is the latest user intent, not an alternative task. Preserve explicit measures, grouping, population and periods; never replace them with a previous question. For a subtask, retrieve only evidence relevant to the original request. Use COUNT(*) for row counts, not COUNT(protected_key); use COUNT(DISTINCT direct_key) only for distinct identities. Do not use display formatting functions, literal labels, or COALESCE with an unbound literal. Return raw nullable category labels and let presentation handle NULL. Bind boolean filters as typed parameters or use direct IS TRUE when supported. Do not add active-status filters unless requested or established by resolved scope. Select the relation containing the requested measure and join verified dimensions only as needed. A count cannot substitute for a sum of hours. For comparisons of independent source totals with compatible units and the same requested period, aggregate each source separately in its own CTE (only direct SUM, COUNT, AVG, MIN or MAX projections, no GROUP BY, HAVING, DISTINCT, window, inner LIMIT or OFFSET). CROSS JOIN the two scalar aggregate CTEs and project both operands and their difference with explicit aliases and the outer safety LIMIT. This is not a fact-level relationship. Do not match unrelated department labels or infer a shared population. Preserve NULL for missing totals. If a grouped comparison lacks a verified mapping, do not silently replace it with a scalar comparison. For threshold counts over per-identity totals, group by the protected identity internally, apply HAVING on the numeric aggregate with a bound threshold, then COUNT(*) in an outer SELECT; never project the identity in final output.';
+  const generationContract = 'For natural-language categorical text filters use lower(column) = lower($n::text) unless exact case is explicitly required; do not use wildcard matching as a substitute for equality. Preserve explicit case-sensitive requests. The question is the resolved analytical task. The originalRequest is the latest user intent, not an alternative task. Preserve explicit measures, grouping, population and periods; never replace them with a previous question. For a subtask, retrieve only evidence relevant to the original request. Use COUNT(*) for row counts, not COUNT(protected_key); use COUNT(DISTINCT direct_key) only for distinct identities. Do not use display formatting functions, literal labels, or COALESCE with an unbound literal. Return raw nullable category labels and let presentation handle NULL. Bind boolean filters as typed parameters or use direct IS TRUE when supported. Do not add active-status filters unless requested or established by resolved scope. Select the relation containing the requested measure and join verified dimensions only as needed. A count cannot substitute for a sum of hours. For comparisons of independent source totals with compatible units and the same requested period, aggregate each source separately in its own CTE (only direct SUM, COUNT, AVG, MIN or MAX projections, no GROUP BY, HAVING, DISTINCT, window, inner LIMIT or OFFSET). CROSS JOIN the two scalar aggregate CTEs and project both operands and their difference with explicit aliases and the outer safety LIMIT. This is not a fact-level relationship. Do not match unrelated department labels or infer a shared population. Preserve NULL for missing totals. If a grouped comparison lacks a verified mapping, do not silently replace it with a scalar comparison. For threshold counts over per-identity totals, group by the protected identity internally, apply HAVING on the numeric aggregate with a bound threshold, then COUNT(*) in an outer SELECT; never project the identity in final output.';
   const baseModel = input.model ?? createLangGraphModel(input.runtime);
   input.privacy.setDestination(input.runtime);
   input.privacy.setExecutionStage('tool_execution');
@@ -94,6 +94,7 @@ export async function runAtomicSqlQuestion(input: {
     generationAttempts++;
   };
   let attempt = 0;
+  let caseDiagnosisAttempted = false;
   let candidate: { restored: z.infer<typeof sqlCandidateSchema>; generated: z.infer<typeof sqlCandidateSchema>; startedAt: number; hasOrdering?: boolean } | undefined;
   let result: (Awaited<ReturnType<AtomicSqlAnalyticsService['execute']>> & {
     sqlReview: { decision: 'accept' }; execution: { status: 'completed' }; generationAttempts: number;
@@ -110,6 +111,7 @@ export async function runAtomicSqlQuestion(input: {
   };
   // Repair hints describe the validator contract, never grant additional access.
   const repairHints: Record<string, string> = {
+    SQL_TEXT_CASE_MISMATCH: 'A bounded authorized lookup found a unique case-insensitive match differing from the supplied text. If the original request does not require exact case, use lower(column) = lower($n::text) for the relevant categorical equality. Preserve all sources, measures and other filters. If exact case is required, retain it and report the empty result.',
     SQL_LITERAL_NOT_ALLOWED: 'Bind every expression constant, including CASE branches, NULL, zero, scale factors and labels, as a typed parameter. Reuse parameter positions where appropriate.',
     SQL_JOIN_RELATIONSHIP_NOT_VERIFIED: 'For independent scalar total comparisons use two ungrouped aggregate CTEs and an explicit CROSS JOIN of their singleton results. Never join unrelated facts or labels. For grouped comparisons require a verified dimension mapping.',
     SQL_JOIN_PREDICATE_NOT_ALLOWED: 'Use only declared relationships with direct keys and proven uniqueness. For comparisons within one relation prefer conditional aggregation followed by a CTE projection rather than joining period aggregates.',
@@ -325,6 +327,22 @@ export async function runAtomicSqlQuestion(input: {
           shape: executed.provenance.shape, appliedLimit: executed.provenance.appliedLimit,
           limitReached: executed.provenance.limitReached, scopeVerification: executed.provenance.scopeVerification } : undefined,
         durationMs: Math.round(performance.now() - startedAt) }));
+      // Do not interpret NULL as zero. Probe once only when the result is incomplete.
+      if (!caseDiagnosisAttempted && process.env.ICN_SQL_VALUE_DISCOVERY_ENABLED === 'true' &&
+          attempt + 1 < maxCandidates && generationAttempts < maxGenerationCalls &&
+          repairDeadline - performance.now() > 12_000 &&
+          (executed.rows.length === 0 || executed.rows.some(row => Object.values(row).some(value => value === null)))) {
+        caseDiagnosisAttempted = true;
+        let mismatch = false;
+        try {
+          mismatch = await input.service.diagnoseTextCaseMismatch(restored.sql, restored.parameters,
+            AbortSignal.any([signal, AbortSignal.timeout(3_000)]));
+        } catch { /* Diagnostic failure must not discard the original SQL result. */ }
+        console.info(JSON.stringify({ event: 'atomic_sql_value_discovery', requestId: input.requestId, caseMismatch: mismatch }));
+        if (mismatch && !signal.aborted && repairDeadline - performance.now() > 8_000) {
+          return rejectCandidate(new Error('SQL_TEXT_CASE_MISMATCH'), 'execution', { restored, generated, startedAt });
+        }
+      }
       result = { ...executed, sqlReview: { decision: 'accept' as const }, execution: { status: 'completed' as const }, generationAttempts, resultScope };
       return { next: 'done' as const };
     } catch (error) {

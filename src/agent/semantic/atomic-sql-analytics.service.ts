@@ -168,7 +168,27 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
 
   get isReady() { return this.ready; }
 
-  async execute(sql: string, parameters: SqlParameter[], signal?: AbortSignal) {
+  // Request-local, bounded lookup. No discovered values leave this method.
+  async diagnoseTextCaseMismatch(sql: string, parameters: SqlParameter[], signal?: AbortSignal): Promise<boolean> {
+    const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), this.getRelationships());
+    const ident = (name: string) => {
+      if (!/^[a-z_][a-z0-9_]*$/.test(name)) throw new Error('SQL_IDENTIFIER_INVALID');
+      return `"${name}"`;
+    };
+    // One probe per diagnosis; no broad enumeration or personal columns.
+    if (validated.textEqualityBindings.length !== 1 || signal?.aborted) return false;
+    const binding = validated.textEqualityBindings[0]!;
+    const value = parameters[binding.parameterIndex];
+    if (typeof value !== 'string' || !value.trim()) return false;
+    const column = ident(binding.column);
+    const relation = binding.relation.split('.').map(ident).join('.');
+    const probe = `SELECT ${column} AS matched_value FROM ${relation} WHERE lower(${column}) = lower($1::text) GROUP BY ${column} LIMIT 2`;
+    const result = await this.execute(probe, [value], signal, 2_000);
+    return result.rows.length === 1 && typeof result.rows[0]?.matched_value === 'string' && result.rows[0].matched_value !== value;
+  }
+
+  async execute(sql: string, parameters: SqlParameter[], signal?: AbortSignal, timeoutMs = QUERY_TIMEOUT_MS) {
+    const queryTimeout = Math.max(1, Math.min(QUERY_TIMEOUT_MS, Math.floor(timeoutMs)));
     if (!this.prisma || !this.ready) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
     if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
     const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), this.getRelationships());
@@ -176,7 +196,7 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
       const { rows, snapshot } = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
         await tx.$executeRawUnsafe('SET LOCAL search_path TO pg_catalog');
-        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${QUERY_TIMEOUT_MS}ms'`);
+        await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${queryTimeout}ms'`);
         await tx.$executeRawUnsafe('SET LOCAL lock_timeout = \'3000ms\'');
         await tx.$executeRawUnsafe('SET LOCAL work_mem = \'16MB\'');
         await tx.$executeRawUnsafe('SET LOCAL max_parallel_workers_per_gather = 0');
@@ -185,7 +205,7 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
         const snapshot = snapshots[0]?.snapshot;
         const rows = await tx.$queryRawUnsafe<Record<string, unknown>[]>(validated.sql, ...validated.parameters);
         return { rows, snapshot };
-      }, { isolationLevel: 'RepeatableRead', maxWait: 3_000, timeout: QUERY_TIMEOUT_MS + 3_000 });
+      }, { isolationLevel: 'RepeatableRead', maxWait: 3_000, timeout: queryTimeout + 3_000 });
       if (rows.length > MAX_RESULT_ROWS) throw new Error('SQL_RESULT_LIMIT_EXCEEDED');
       if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
       const normalizedRows = rows.map((row) => Object.fromEntries(Object.entries(row).map(([name, value]) => [name,

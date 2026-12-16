@@ -11,7 +11,9 @@ export type SqlRelationship =
   | { columns: string; cardinality: 'many-to-one'; many: string; one: string; castToTextOrigin?: string };
 export type SqlSchema = Record<string, SqlRelation>;
 export type SqlParameter = string | null;
+export type TextEqualityBinding = { relation: string; column: string; parameterIndex: number };
 export type ValidatedSql = {
+  textEqualityBindings: TextEqualityBinding[];
   sql: string;
   parameters: SqlParameter[];
   limit: number;
@@ -128,6 +130,8 @@ export async function validateAtomicSql(
 
   const verifiedJoins = new Map(relationships.map((rule) => [rule.columns, rule]));
   const usedParams = new Set<number>();
+  const parameterOccurrences = new Map<number, number>();
+  const textEqualityBindings: TextEqualityBinding[] = [];
   let finalResultLimit: number | undefined;
   let visitedNodes = 0;
   const visitExpression = (value: unknown, scope: Scope, outputAliases = new Set<string>(), depth = 0, fieldPath = 'query'): Set<string> => {
@@ -149,6 +153,7 @@ export async function validateAtomicSql(
         const index = Number(node.number);
         if (!Number.isInteger(index) || index < 1 || index > parameters.length) fail('SQL_PARAMETER_REFERENCE_INVALID');
         usedParams.add(index);
+        parameterOccurrences.set(index, (parameterOccurrences.get(index) ?? 0) + 1);
         return new Set();
       }
       if (kind === 'FuncCall') {
@@ -252,6 +257,7 @@ export async function validateAtomicSql(
     if (select.whereClause !== undefined) {
       visitExpression(select.whereClause, scope, new Set(), depth + 1);
       if (hasForbiddenProtectedFilter(select.whereClause, scope)) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED', 'whereClause', 'WhereClause');
+      collectTextEqualities(select.whereClause, scope);
     }
     if (select.havingClause !== undefined) {
       visitExpression(select.havingClause, scope, aliases, depth + 1);
@@ -360,7 +366,7 @@ export async function validateAtomicSql(
       sort?.sortby_dir === 'SORTBY_ASC' || sort?.sortby_dir === 'SORTBY_DEFAULT' || sort?.sortby_dir === undefined ? 'asc' : 'unknown';
     return { column, direction };
   });
-  return { sql, parameters, limit: finalResultLimit, hasOrdering: ordering.length > 0, columns,
+  return { sql, parameters, textEqualityBindings: textEqualityBindings.filter(binding => parameterOccurrences.get(binding.parameterIndex + 1) === 1), limit: finalResultLimit, hasOrdering: ordering.length > 0, columns,
     executionShape: describeExecutionShape(root, parameters.length),
     semanticContract: deriveSqlSemanticContract(root, parameters, schema),
     resultStructure: { ordering, grouped: Boolean(root.SelectStmt.groupClause?.length), distinct: Boolean(root.SelectStmt.distinctClause?.length) } };
@@ -668,6 +674,31 @@ export async function validateAtomicSql(
 
     if (!validRelationship || !validDirection || !validJoinType) {
       fail('SQL_JOIN_CARDINALITY_NOT_SAFE', 'jointype', 'JoinExpr');
+    }
+  }
+  // Only positive direct text equalities in WHERE conjunctions; no OR, NOT,
+  // computed columns, protected fields or shared parameters.
+  function collectTextEqualities(value: unknown, scope: Scope): void {
+    const entry = oneNode(value);
+    if (entry?.[0] === 'BoolExpr' && entry[1].boolop === 'AND_EXPR') {
+      for (const arg of entry[1].args ?? []) collectTextEqualities(arg, scope);
+      return;
+    }
+    if (entry?.[0] !== 'A_Expr' || entry[1].kind !== 'AEXPR_OP' || operatorName(entry[1]) !== '=') return;
+    for (const [left, right] of [[entry[1].lexpr, entry[1].rexpr], [entry[1].rexpr, entry[1].lexpr]]) {
+      const ref = directReference(left, scope);
+      const origin = ref?.source.directColumns?.get(ref.column);
+      if (!origin) continue;
+      const dot = origin.lastIndexOf('.');
+      const relation = origin.slice(0, dot), column = origin.slice(dot + 1);
+      const policy = schema[relation]?.columns[column];
+      if (!policy?.selectable || policy.classification !== 'INTERNAL' || policy.type !== 'text') continue;
+      let param = oneNode(right);
+      if (param?.[0] === 'TypeCast' && typeName(param[1].typeName) === 'text') param = oneNode(param[1].arg);
+      if (param?.[0] !== 'ParamRef') continue;
+      const parameterIndex = Number(param[1].number) - 1;
+      if (typeof parameters[parameterIndex] !== 'string') continue;
+      textEqualityBindings.push({ relation, column, parameterIndex });
     }
   }
   function directReference(value: unknown, scope: Scope): { source: Source; column: string } | undefined {
