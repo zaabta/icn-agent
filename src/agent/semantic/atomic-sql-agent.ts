@@ -2,6 +2,8 @@ import { Annotation, END, START, StateGraph } from '@langchain/langgraph';
 import { createHash } from 'node:crypto';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { z } from 'zod';
+import { classifyProviderError } from '../graph/provider-errors.js';
+import { compileSemanticQueryPlan, semanticQueryPlanSchema } from './semantic-query-plan.js';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
 import type { PrivacyGateway } from '../../privacy/privacy-gateway.js';
 import { createLangGraphModel } from '../graph/model-factory.js';
@@ -28,6 +30,9 @@ const querySchema = z.object({
     ctx.addIssue({ code: 'custom', path: ['decision'], message: 'query requires SQL and null reason; unsupported requires null SQL, empty parameters and a reason' });
   }
 });
+
+// Only a flat envelope is sent to the provider. Nested plan validation is local.
+const semanticPlanEnvelope = z.object({ planJson: z.string() }).strict();
 
 const sqlCheckSchema = z.object({
   decision: z.enum(['accept', 'reject']),
@@ -114,6 +119,45 @@ export async function runAtomicSqlQuestion(input: {
     SQL_PARAMETER_REFERENCE_INVALID: 'Use valid parameter positions matching the supplied parameter array.',
     SQL_TOP_N_ORDER_REQUIRED: 'Order the requested ranking by its measure before applying the outer limit.',
   };
+  // One optional attempt per request; never alter the existing SQL provider schema.
+  let planAttempted = false;
+  const trySemanticPlan = async (): Promise<z.infer<typeof sqlCandidateSchema> | undefined> => {
+    if (planAttempted || process.env.ICN_SEMANTIC_PLAN_ENABLED !== 'true') return undefined;
+    planAttempted = true;
+    const diagnostic = (reason: string) => console.info(JSON.stringify({
+      event: 'atomic_sql_semantic_plan_fallback', requestId: input.requestId, reason,
+    }));
+    let output: unknown;
+    const startedAt = performance.now();
+    try {
+      const planModel = baseModel.withStructuredOutput(semanticPlanEnvelope, { strict: false, includeRaw: true });
+      beforeGeneration();
+      output = await input.privacy.invoke(planModel, [
+        new SystemMessage(`Return planJson as a JSON string, or the string null for unsupported or complex requests. The JSON object has source, dimensions (array of fully qualified schema.relation.column), measure (operation count/sum/avg/min/max and column, null for count), filters (array of column/operator/value strings), top (integer or null). Only simple row counts and single numeric aggregates with direct dimensions and conjunctive comparisons are supported. Use the measure relation as source. Do not add filters not requested or established by scope. Return null for distinct counts, comparisons of aggregates, complex joins, or other unsupported semantics. ${generationContract}\n${sharedSqlContext}`),
+        question,
+      ], { signal }, 'planner', input.runtime, trustedMetadata);
+    } catch (error) {
+      if (input.signal.aborted || signal.aborted) throw error;
+      const failure = classifyProviderError(error);
+      if (failure?.code !== 'MODEL_CONFIGURATION_FAILED' && failure?.code !== 'UNSUPPORTED_MODEL_PARAMETER') throw error;
+      diagnostic('provider_configuration');
+      return undefined;
+    }
+    await input.onUsage?.({ requestId: input.requestId, role: 'PLANNER', usage: (output as any)?.raw?.usage_metadata,
+      latencyMs: Math.round(performance.now() - startedAt), status: 'success' });
+    const envelope = semanticPlanEnvelope.safeParse((output as { parsed?: unknown } | null)?.parsed ?? output);
+    if (!envelope.success || envelope.data.planJson.length > 16000) { diagnostic('invalid_envelope'); return undefined; }
+    let json: unknown;
+    try { json = JSON.parse(envelope.data.planJson); } catch { diagnostic('invalid_json'); return undefined; }
+    if (json === null) { diagnostic('unsupported_subset'); return undefined; }
+    const plan = semanticQueryPlanSchema.safeParse(json);
+    if (!plan.success) { diagnostic('invalid_plan'); return undefined; }
+    // Invalid or unauthorized compiler inputs fail closed, not through fallback.
+    const compiled = sqlCandidateSchema.parse(compileSemanticQueryPlan(plan.data, catalog, relationships, capabilities.maxRows));
+    console.info(JSON.stringify({ event: 'atomic_sql_semantic_plan_compiled', requestId: input.requestId }));
+    return compiled;
+  };
+
   const generate = async () => {
     if (attempt >= maxCandidates) throw exhausted();
     if (input.signal.aborted) throw new Error('SQL_QUERY_CANCELLED');
@@ -127,6 +171,8 @@ export async function runAtomicSqlQuestion(input: {
     input.privacy.setExecutionStage('tool_execution');
     const startedAt = performance.now();
     // Provider, privacy and budget failures are not SQL repair failures.
+    const compiled = await trySemanticPlan();
+    const generatedCandidate = compiled ?? await (async (): Promise<z.infer<typeof sqlCandidateSchema> | null> => {
     const generated = await invokeStructuredOutput({
       node: 'planner', schemaName: 'atomicSqlQuery', schema: querySchema,
       runtime: input.runtime, requestId: input.requestId, messages,
@@ -143,11 +189,13 @@ export async function runAtomicSqlQuestion(input: {
         capabilityRechecked = true;
         feedback.push({ sql: '', parameterCount: 0, code: 'SQL_CAPABILITY_RECHECK',
           repairGuidance: 'Reassess the original request against every authorized relation and verified measure. If supported, generate SQL; if genuinely unsupported, confirm unsupported. Never invent a source or substitute a different measure.' });
-        return generate();
+        return null;
       }
       throw Object.assign(new Error('SQL_CAPABILITY_UNAVAILABLE'), { code: 'SQL_CAPABILITY_UNAVAILABLE', recoverable: false });
     }
-    const generatedCandidate = sqlCandidateSchema.parse({ sql: generated.parsed.sql, parameters: generated.parsed.parameters });
+    return sqlCandidateSchema.parse({ sql: generated.parsed.sql, parameters: generated.parsed.parameters });
+    })();
+    if (!generatedCandidate) return generate();
     const restored = sqlCandidateSchema.parse(input.privacy.restoreForTool(generatedCandidate, { type: 'object', properties: {
       sql: { type: 'string' }, parameters: { type: 'array', items: { type: 'string' } },
     } }));
@@ -217,6 +265,7 @@ export async function runAtomicSqlQuestion(input: {
       const validated = await validateAtomicSql(current.restored.sql, current.restored.parameters, catalog, relationships);
       candidate = { ...current, hasOrdering: validated.hasOrdering };
     } catch (error) {
+      if (error instanceof Error && error.message === 'SQL_PRIVACY_REFERENCE_UNRESOLVED') throw error;
       return rejectCandidate(error, 'prevalidation', current);
     }
     return { next: 'review' as const };
