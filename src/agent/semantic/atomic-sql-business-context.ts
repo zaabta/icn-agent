@@ -27,7 +27,13 @@ export const ATOMIC_SQL_SCHEMA: SqlSchema = {
     ['normal_fm_ratio','numeric','AGGREGATE',true], ['fm_record_count','integer','AGGREGATE',true], ['total_fm_hours','numeric','AGGREGATE',true],
     ['fm_limit_hours','numeric','AGGREGATE',true], ['excess_fm_hours','numeric','AGGREGATE',true], ['limit_status','text','INTERNAL',true], ['needs_review','boolean','INTERNAL',true],
   ].map(([name,type,classification,selectable]) => [name, { type, classification, selectable }])) },
-  'public.personnel': { columns: { id: { type:'uuid',classification:'PERSONAL',selectable:false }, personnel_type: { type:'text',classification:'INTERNAL',selectable:true }, is_active: { type:'boolean',classification:'INTERNAL',selectable:true } } },
+  'public.personnel': { columns: { id: { type:'uuid',classification:'PERSONAL',selectable:false }, personnel_type: { type:'text',classification:'INTERNAL',selectable:true }, is_active: { type:'boolean',classification:'INTERNAL',selectable:true },
+    title: { type:'text',classification:'INTERNAL',selectable:true },
+    department: { type:'text',classification:'INTERNAL',selectable:true },
+    division: { type:'text',classification:'INTERNAL',selectable:true },
+    location: { type:'text',classification:'INTERNAL',selectable:true },
+    hired_at: { type:'date',classification:'INTERNAL',selectable:true }
+  } },
   'public.attendance_devamsiz_runs': { columns: Object.fromEntries([
     ['id','uuid','PERSONAL',false], ['work_date','date','INTERNAL',true], ['schedule_slot','text','INTERNAL',true], ['started_at','timestamptz','INTERNAL',true], ['finished_at','timestamptz','INTERNAL',true],
     ...['duration_ms','fetched_count','devamsiz_count','email_recipient_count','email_sent_count','unrouted_count','identity_matched_count','unresolved_identity_count','unresolved_assignment_count','skipped_count','duplicate_count'].map((n)=>[n,'integer','AGGREGATE',true]),
@@ -59,6 +65,8 @@ export const ATOMIC_SQL_BUSINESS_CONTEXT = `
 Verified business metadata for interpreting the authorized data (it does not grant access):
 
 Fazla Mesai — public.fm_monthly_records contains processed monthly overtime records. total_fm_hours is recorded overtime hours; fm_limit_hours is the corresponding overtime limit; excess_fm_hours is the amount recorded beyond that limit. year and month identify the calendar month. These measures answer different questions and must not be substituted for one another. Department, division, and company columns are stored labels; no relationship to Daily Reports or public.departments is verified.
+
+Personnel — public.personnel contains personnel records with current organizational labels, job title, work location, employment date, type and active status. Use these dimensions for authorized workforce aggregate queries. Current personnel labels are not historical monthly FM labels. Join FM records to personnel only through the verified relationship and preserve the requested time scope. Use parameterized filters and case-insensitive matching for textual organizational labels. Do not infer personal identities from these dimensions.
 
 Daily Reports — report_assistant.reports contains report-level work measurements. report_date is the report date; manhour is regular work hours, overtime_manhour is overtime hours, total_manhour is total person-hours, and actual_manday is person-days. actual_quantity is meaningful only with its unit. Do not treat these as FM processed monthly records. public.daily_reports is the parent report record; its department_id can be related to public.departments only through the verified relationship. The report view's id can be related to the parent record only through the verified relationship.
 
