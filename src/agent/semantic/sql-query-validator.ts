@@ -38,7 +38,7 @@ export type SqlStructureSummary = {
 };
 
 type Node = Record<string, any>;
-type Source = { columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; uniqueKeys?: string[][]; periodKeys?: Map<string, string>; directColumns?: Map<string, string> };
+type Source = { scalarAggregate?: boolean; columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; uniqueKeys?: string[][]; periodKeys?: Map<string, string>; directColumns?: Map<string, string> };
 type Scope = { outputOrigins?: Map<string, Set<string>>; aliases: Map<string, Source>; ctes: Map<string, Source>; usingColumns: Set<string> };
 
 const MAX_SQL_LENGTH = 24_000;
@@ -82,7 +82,7 @@ export function getAtomicSqlCapabilities(relationships: readonly SqlRelationship
     maxParameters: MAX_PARAMETERS, maxRows: MAX_ROWS, maxColumns: MAX_COLUMNS,
     relationships,
     restrictions: ['No set operations (UNION, INTERSECT, EXCEPT)', 'No recursive CTEs',
-      'No cast modifiers or array casts', 'Bind expression constants', 'No unverified joins', 'No expression subqueries; use CTEs', 'Join keys must be direct columns except the exact UUID-to-text cast declared by a verified relationship; right key must retain proven uniqueness', 'No source column alias lists or lateral subqueries',
+      'No cast modifiers or array casts', 'Bind expression constants', 'No unverified joins; exception: explicit CROSS JOIN of two independently validated ungrouped scalar aggregate results (no row-level join)', 'No expression subqueries; use CTEs', 'Join keys must be direct columns except the exact UUID-to-text cast declared by a verified relationship; right key must retain proven uniqueness', 'No source column alias lists or lateral subqueries',
       'Protected keys may be grouped in internal CTEs and tested with direct IS NOT NULL predicates; never project them in final output or use them in other filters or window definitions',
       'Use selectable category labels for window partitions; use conditional aggregates on nonprotected fields for internal identity cohorts',
       'Every projection including CTE projections requires an explicit alias'],
@@ -224,7 +224,7 @@ export async function validateAtomicSql(
           if (type) mappedTypes.set(name, type);
           mappedClassifications.set(name, source.classifications?.get(aliases[index]!) ?? 'INTERNAL');
         });
-        ctes.set(cte.ctename, { columns: mapped, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect, periodKeys: mappedPeriods, uniqueKeys: source.uniqueKeys?.map(key => key.map(column => (cteNames.length ? cteNames as string[] : aliases)[aliases.indexOf(column)]!)) });
+        ctes.set(cte.ctename, { scalarAggregate: source.scalarAggregate, columns: mapped, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect, periodKeys: mappedPeriods, uniqueKeys: source.uniqueKeys?.map(key => key.map(column => (cteNames.length ? cteNames as string[] : aliases)[aliases.indexOf(column)]!)) });
       }
     }
 
@@ -313,6 +313,14 @@ export async function validateAtomicSql(
       if (key.length === select.groupClause.length) uniqueKeys.push([...new Set(key)]);
     }
     return {
+      // Only direct, non-window scalar aggregate projections prove exactly one row.
+      // LIMIT 1, DISTINCT, or a grouped result never establish this property.
+      scalarAggregate: !select.groupClause && !select.havingClause && !select.distinctClause &&
+        !select.windowClause && !select.limitCount && !select.limitOffset && targetList.every((target: any) => {
+          const call = oneNode(target.ResTarget.val);
+          return call?.[0] === 'FuncCall' && !call[1].over &&
+            ['sum', 'count', 'avg', 'min', 'max'].includes((call[1].funcname ?? []).map(str).join('.'));
+        }),
       directColumns, uniqueColumns, uniqueKeys, periodKeys,
       columns: new Map(names.map((name, index) => {
         const value = targetList[index]!.ResTarget.val;
@@ -415,6 +423,13 @@ export async function validateAtomicSql(
       const right = readFrom(node.rarg, rightScope, depth + 1);
       if ([...leftScope.aliases.keys()].some((alias) => rightScope.aliases.has(alias)) || node.alias || node.join_using_alias) fail('SQL_ALIAS_DUPLICATE');
       const joined: Scope = { aliases: new Map([...leftScope.aliases, ...rightScope.aliases]), ctes: scope.ctes, usingColumns: new Set() };
+      // Scalar aggregates cannot multiply fact rows. No relationship is asserted
+      // between the underlying sources; all normal column/privacy checks still apply.
+      if (node.jointype === 'JOIN_INNER' && !node.quals && !node.usingClause?.length &&
+          left.scalarAggregate && right.scalarAggregate) {
+        scope.aliases = joined.aliases;
+        return combineColumns(left, right, joined.usingColumns);
+      }
       const relationshipPairs: Array<[string, string]> = [];
       for (const using of (node.usingClause ?? []).map(str)) {
         if (!using || !left.columns.has(using) || !right.columns.has(using)) fail('SQL_JOIN_USING_INVALID');
