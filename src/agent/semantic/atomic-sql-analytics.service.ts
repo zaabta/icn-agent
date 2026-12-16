@@ -1,5 +1,5 @@
 import { completedSqlProvenance } from './execution-provenance.js';
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { config } from '../../config.js';
@@ -52,6 +52,9 @@ export async function assertRestrictedAtomicSqlDatabaseRole(connectionString: st
 
 @Injectable()
 export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(AtomicSqlAnalyticsService.name);
+  private initializationStatus: 'not_configured' | 'initializing' | 'ready' | 'unavailable' = 'not_configured';
+  private initializationError?: string;
   private prisma?: PrismaClient;
   private ready = false;
   private catalog?: SqlSchema;
@@ -59,6 +62,37 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
 
   async onModuleInit() {
     if (!config.semanticDatabaseUrl) return;
+    this.initializationStatus = 'initializing';
+    try {
+      await this.initialize();
+      this.initializationStatus = 'ready';
+      this.initializationError = undefined;
+    } catch (error) {
+      this.ready = false;
+      this.catalog = undefined;
+      this.relationships = [];
+      this.prisma = undefined;
+      this.initializationStatus = 'unavailable';
+      const knownErrors = new Set([
+        'ATOMIC_SQL_DATABASE_URL_INVALID', 'ATOMIC_SQL_DATABASE_URL_MUST_USE_POSTGRES',
+        'ATOMIC_SQL_DATABASE_URL_OPTION_NOT_ALLOWED', 'SEMANTIC_ANALYTICS_PRODUCTION_DISABLED',
+        'ATOMIC_SQL_DATABASE_TARGET_NOT_ALLOWLISTED', 'ATOMIC_SQL_DATABASE_ROLE_TOO_PRIVILEGED',
+        'ATOMIC_SQL_DATABASE_GRANTS_OUT_OF_SCOPE', 'ATOMIC_SQL_DATABASE_READ_GRANTS_MISSING',
+        'SEMANTIC_DATABASE_PARSER_VERSION_MISMATCH', 'SEMANTIC_DATABASE_SCHEMA_MISSING',
+        'SEMANTIC_DATABASE_SCHEMA_MISMATCH',
+      ]);
+      this.initializationError = error instanceof Error && knownErrors.has(error.message)
+        ? error.message : 'SEMANTIC_DATABASE_INITIALIZATION_FAILED';
+      this.logger.error(`SQL analytics disabled: ${this.initializationError}`);
+    }
+  }
+
+  get initializationState() {
+    return { status: this.initializationStatus, errorCode: this.initializationError };
+  }
+
+  private async initialize() {
+    if (!config.semanticDatabaseUrl) throw new Error('SEMANTIC_DATABASE_INITIALIZATION_FAILED');
     const production = process.env.NODE_ENV === 'production';
     const target = validateAtomicSqlDatabaseTarget(config.semanticDatabaseUrl, {
       production, enabled: config.semanticProductionEnabled,
@@ -115,7 +149,7 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
       this.prisma = prisma;
       this.ready = true;
     } catch (error) {
-      await prisma.$disconnect();
+      await prisma.$disconnect().catch(() => undefined);
       throw error;
     }
   }
