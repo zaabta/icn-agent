@@ -26,8 +26,8 @@ function toolResultsPrompt(results: ToolEvidenceResult[], privacy: PrivacyGatewa
   let evidenceIndex = 0;
   let citationIndex = 0;
   const sources = new Map<string, GraphSource>();
-  const promptResults = results.filter((entry) =>
-    !(entry.kind === 'documents' && !((entry.result as any)?.hits?.length))).map((entry, resultIndex) => {
+  const promptResults = results.map((entry, resultIndex) => {
+      if (entry.kind === 'documents' && !((entry.result as any)?.hits?.length)) return undefined;
       if (!entry.scope || entry.scope.tenantId !== principal.tenantId || entry.scope.userId !== principal.userId)
         throw new Error('TOOL_RESULT_SCOPE_MISMATCH');
       if (entry.execution && (entry.execution.status !== 'completed' || entry.execution.evidence.authorization !== 'authorized'))
@@ -56,7 +56,7 @@ function toolResultsPrompt(results: ToolEvidenceResult[], privacy: PrivacyGatewa
           })
         }
         : result;
-      const evidenceId = `T${++evidenceIndex}`;
+      const evidenceId = `T${resultIndex + 1}`;
       const recordSources = (((result as any)?.records ?? []) as any[]).flatMap((record, index) =>
         record?.source ? [{ source: record.source, evidenceId: `${evidenceId}:S${index + 1}` }] : []);
       const referenceSources = [

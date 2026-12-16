@@ -407,7 +407,7 @@ export function createLangGraphOrchestrator(deps: {
         backendTools: state.backendTools, progress: state.progress,
         audit: deps.onToolAudit, restore: (value, schema) => privacy.restoreForTool(value, schema),
         runSqlAnalytics: deps.atomicSqlAnalytics?.isReady ? (task) => runAtomicSqlQuestion({
-          service: deps.atomicSqlAnalytics!, question: task, history: state.history,
+          service: deps.atomicSqlAnalytics!, question: task, originalRequest: state.message, history: state.history,
           runtime: state.runtime.planner, requestId: state.requestId, signal: state.signal, privacy,
           model: deps.models?.planner,
           consumeLlmCall: () => {
