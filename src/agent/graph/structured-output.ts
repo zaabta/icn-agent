@@ -63,7 +63,7 @@ function parserFailure(error: unknown) {
   return ['OutputParserException', 'ZodError'].includes(String(value.name)) || value.code === 'OUTPUT_PARSING_FAILURE';
 }
 
-/** Retry only a schema/parser failure once, using the same configured model and masked invocation path. */
+/** Retry only schema/parser failures within a bounded attempt budget, using the same configured model and masked invocation path. */
 export async function invokeStructuredOutput<T>(options: {
   node: 'router' | 'planner' | 'answer';
   schemaName: string;
@@ -75,7 +75,10 @@ export async function invokeStructuredOutput<T>(options: {
   beforeAttempt?: () => void;
 }): Promise<{ parsed: T; raw: unknown; attempts: number }> {
   let messages = options.messages;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  // Only planning decisions get an additional bounded schema repair.
+  const maxAttempts = options.schemaName === 'planSchema' && options.node !== 'answer' ? 3 : 2;
+  const accumulatedIssues = new Map<string, ReturnType<typeof validationIssues>[number]>();
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     options.beforeAttempt?.();
     let output: unknown;
     try {
@@ -89,7 +92,7 @@ export async function invokeStructuredOutput<T>(options: {
           : null,
         ...diagnostic(undefined),
       });
-      if (attempt === 1 && parserFailure(error)) {
+      if (attempt < maxAttempts && parserFailure(error)) {
         messages = [...messages, new SystemMessage(`Your previous response did not match ${options.schemaName}. Return a corrected response matching the required structured schema. Do not add explanations.`)];
         continue;
       }
@@ -100,8 +103,9 @@ export async function invokeStructuredOutput<T>(options: {
     if (result.success) return { parsed: result.data, raw: output, attempts: attempt };
     const issues = validationIssues(result.error);
     log(options, attempt, 'validation_error', { validationIssues: issues, ...diagnostic(output) });
-    if (attempt === 2) throw new AgentRequestFailure('INVALID_MODEL_OUTPUT', { requestId: options.requestId });
-    messages = [...messages, new SystemMessage(`Your previous response failed validation for ${options.schemaName}. Validation issues: ${JSON.stringify(issues)}. Return a corrected response matching the required structured schema. Do not add explanations.`)];
+    if (attempt === maxAttempts) throw new AgentRequestFailure('INVALID_MODEL_OUTPUT', { requestId: options.requestId });
+    for (const issue of issues) accumulatedIssues.set(JSON.stringify(issue), issue);
+    messages = [...options.messages, new SystemMessage(`Your previous response failed validation for ${options.schemaName}. Current and earlier validation issues: ${JSON.stringify([...accumulatedIssues.values()].slice(-24))}. Correct all applicable issues together. Return a complete corrected response matching the required structured schema. Do not add explanations.`)];
   }
   throw new AgentRequestFailure('INVALID_MODEL_OUTPUT', { requestId: options.requestId });
 }
