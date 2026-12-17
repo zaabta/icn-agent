@@ -75,3 +75,21 @@ test('persisted clarification survives a fresh turn resolver', async()=>{
   assert.equal(isPersonnelMessage({}),false);
   assert.equal(pendingPersonnelMessage({...marker,expiresAt:0}),undefined);
 });
+
+test('reported ranking variants use local identity path', async()=>{
+  for (const [query,top,direction,month] of [
+    ['- Kasım 2026 en fazla mesai yapan kimdir?',1,'desc',11],
+    ['- 2026 yılında en fazla mesai yapan 10 kişi kimdir?\nadı ve soyadı',10,'desc',undefined],
+    ['2026 yılında en az fazla mesai yapan kimdir?',1,'asc',undefined],
+  ] as const) {
+    const intent = parse(query);
+    assert.equal(intent.top,top); assert.equal(intent.direction,direction); assert.equal(intent.month,month);
+    const db = fixture([{name:'Test User',hours:'12.5'}]);
+    assert.match((await personnelFM(db,intent)).answer,/Test User/);
+    assert.deepEqual(db.calls[0]!.values.slice(-3),[direction==='asc',direction==='desc',top]);
+  }
+});
+test('month between possessive name and measure preserves name',()=>{
+  const intent = parse("- Okan Serbest'in Ekim 2026 fazla mesaisi kaç saat?");
+  assert.equal(intent.name,'okan serbest'); assert.equal(intent.month,10);
+});

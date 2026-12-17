@@ -1,5 +1,5 @@
 type Period = { year?: number; month?: number };
-export type Intent = Period & { name?: string; top?: number; confirm?: string; invalid?: boolean };
+export type Intent = Period & { name?: string; top?: number; direction?: 'asc' | 'desc'; confirm?: string; invalid?: boolean };
 type Result = { answer: string; outcome: 'success' | 'empty' | 'clarification'; next?: Intent };
 type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T> };
 type Person = { id: string; name: string };
@@ -32,26 +32,28 @@ export class PersonnelTurns {
   take(key: string, message: string): Intent | undefined {
     const previous = this.pending.get(key);
     this.pending.delete(key);
-    const s = fold(message).replace(/[?,.!]/g,' ').replace(/\s+/g,' ').trim();
+    const s = fold(message).replace(/^[\s*•-]+/,'').replace(/[?,.!]/g,' ').replace(/\s+/g,' ').trim();
     const prior = previous && previous.until > Date.now() ? previous.intent : undefined;
-    if (prior?.confirm && /^(evet|tamam|dogru)$/.test(s)) {
+    if (prior?.confirm && /^(evet(?: o)?|tamam|dogru)$/.test(s)) {
       return { ...prior, name: prior.confirm, confirm: undefined };
     }
     if (prior && /^(hayir|iptal)$/.test(s)) return {};
     const years = s.match(/\b20\d\d\b/g) ?? [];
-    const dates = s.split(' ').filter(w=>months.includes(w));
+    const normalized = s.replace(/\b(20\d\d)['’](?:da|de|ta|te|nin|in)\b/g,'$1');
+    const dates = normalized.split(' ').filter(w=>months.includes(w));
     const period = { year: years.length ? Number(years[0]) : undefined,
       month: dates.length ? months.indexOf(dates[0]!)+1 : undefined };
-    const rest = s.split(' ').filter(w=>!months.includes(w) && !/^20\d\d$/.test(w)).join(' ')
+    const rest = normalized.split(' ').filter(w=>!months.includes(w) && !/^20\d\d$/.test(w)).join(' ')
+      .replace(/\b(?:adi ve soyadi|ad ve soyad|isimleriyle|isimleri)\b/g,' ')
       .replace(/\b(yilinda|yili|icin|ayinda|ayi|ayini bilmiyorum|tum yil)\b/g,' ').replace(/\s+/g,' ').trim();
     const invalid = years.length>1 || dates.length>1 || /\d/.test(rest.replace(/\b\d{1,2} (kisi|personel)\b/,''));
     if (prior && !rest && (period.year || period.month)) return { ...prior,
       year:period.year ?? prior.year, month:period.month ?? prior.month, invalid };
     const fm = /\b(?:fazl[ae] m[ae]sai\w*|fm\w*)\b/;
-    if (!fm.test(rest) && !/^en cok mesai yapan/.test(rest)) return;
-    const rank = rest.match(/^en (?:fazla|cok) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,2}) (?:kisi|personel))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
-    if (rank) return { ...period, top:Number(rank[1] ?? 1), invalid };
-    const prefix = rest.split(fm)[0]!.trim().replace(/['’](?:in|un|nin|nun)$/,'');
+    if (!fm.test(rest) && !/^en (?:fazla|cok|az) mesai yapan/.test(rest)) return;
+    const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,2}) (?:kisi|personel))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
+    if (rank) return { ...period, top:Number(rank[2] ?? 1), direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
+    const prefix = rest.split(fm)[0]!.trim().replace(/['’](?:in|un|nin|nun)$/,'').trim();
     if (!/^[\p{L}'-]+(?: [\p{L}'-]+){1,4}$/u.test(prefix) ||
         /\b(toplam|personel|personeller|yonetimi|daily|reports|departman|gore|aktif|en|saat|limit|proje|bazli|rapor|unvan|tum)\b/.test(prefix)) return;
     const tail = rest.split(fm)[1]?.trim() ?? '';
@@ -80,11 +82,13 @@ export async function personnelFM(db: Read, intent: Intent): Promise<Result> {
       )
       SELECT p.first_name || ' ' || p.last_name AS name, t.hours::text AS hours
       FROM totals t LEFT JOIN public.personnel p ON p.id=t.personnel_id
-      ORDER BY t.hours DESC FETCH FIRST ${top} ROWS WITH TIES`;
+      ORDER BY CASE WHEN ${intent.direction === 'asc'}::boolean THEN t.hours END ASC,
+        CASE WHEN ${intent.direction !== 'asc'}::boolean THEN t.hours END DESC
+      FETCH FIRST ${top} ROWS WITH TIES`;
     if (!rows.length) return empty(label+' için pozitif fazla mesai kaydı bulunamadı.');
     if (rows.length>20 || rows.some(r=>!r.name) || new Set(rows.map(r=>fold(r.name!))).size!==rows.length)
       return empty('Eşitlik veya kişi eşleşmesi nedeniyle sıralama net değil. Dönemi daraltın.');
-    return { outcome:'success', answer:label+' • Kayıtlı fazla mesai (Personel Yönetimi)\n'+
+    return { outcome:'success', answer:label+' • '+(intent.direction === 'asc' ? 'En düşük pozitif' : 'En yüksek')+' kayıtlı fazla mesai (Personel Yönetimi)\n'+
       rows.map(r=>'- '+clean(r.name!)+' — '+r.hours+' saat').join('\n') };
   }
   if (!name) return empty('Ad ve soyad gerekli.');
