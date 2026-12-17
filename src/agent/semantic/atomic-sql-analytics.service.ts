@@ -1,3 +1,4 @@
+import { personnelFM } from './personnel-fm.js';
 import { completedSqlProvenance } from './execution-provenance.js';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
@@ -164,6 +165,16 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
   getRelationships(): SqlRelationship[] {
     if (!this.ready) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
     return structuredClone(this.relationships);
+  }
+
+  async personnelOvertime(intent: Parameters<typeof personnelFM>[1]) {
+    if (!this.ready || !this.prisma) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
+    return this.prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+      await tx.$executeRawUnsafe('SET LOCAL search_path TO pg_catalog');
+      await tx.$executeRawUnsafe("SET LOCAL statement_timeout = '5000ms'");
+      return personnelFM(tx, intent);
+    }, { isolationLevel: 'RepeatableRead', maxWait: 3000, timeout: 12000 });
   }
 
   get isReady() { return this.ready; }

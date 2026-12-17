@@ -1,0 +1,63 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PersonnelTurns, personnelFM } from '../src/agent/semantic/personnel-fm.js';
+
+const employee = { id:'private-key', name:'Okan Serbest' };
+const parse = (message:string) => new PersonnelTurns().take('a',message)!;
+function fixture(...responses: unknown[][]) {
+  const calls: {sql:string; values:unknown[]}[] = [];
+  return { calls, async $queryRaw<T>(query:TemplateStringsArray,...values:unknown[]) {
+    calls.push({ sql:query.join('?'),values });
+    assert.ok(responses.length);
+    return responses.shift() as T;
+  }};
+}
+test('typo, year alone, confirmation, bound key and decimal hours', async()=>{
+  const turns = new PersonnelTurns();
+  const db = fixture([employee],[employee],[{month:11,hours:'12.50',total:'12.50'}]);
+  const first = await personnelFM(db,turns.take('a',"Okan Serberst'in fazla mesaisi var mı?")!);
+  assert.equal(first.outcome,'clarification');
+  turns.remember('a',first.next);
+  assert.equal(turns.take('b','2026'),undefined);
+  const second = await personnelFM(db,turns.take('a','2026, ayını bilmiyorum.')!);
+  assert.match(second.answer,/Okan Serbest/);
+  assert.equal(db.calls.length,1);
+  turns.remember('a',second.next);
+  const result = await personnelFM(db,turns.take('a','evet')!);
+  assert.match(result.answer,/12.50 saat/);
+  assert.doesNotMatch(result.answer,/private-key/);
+  assert.deepEqual(db.calls[2]!.values,['private-key',2026,null,null]);
+  assert.ok(db.calls.every(c=>!c.sql.includes('private-key')));
+});
+test('duplicate names never select a person',async()=>{
+  const db = fixture([employee,{...employee,id:'other'}]);
+  assert.equal((await personnelFM(db,parse('OKAN SERBEST fazle mesai nedir 2026?'))).outcome,'empty');
+  assert.equal(db.calls.length,1);
+});
+test('month, zero and absent rows differ',async()=>{
+  const intent = parse('Kasım 2026 Okan Serbest fazla mesai kaç saat?');
+  assert.equal(intent.month,11);
+  assert.equal((await personnelFM(fixture([employee],[]),intent)).outcome,'empty');
+  assert.equal((await personnelFM(fixture([employee],[{month:11,hours:'0',total:'0'}]),intent)).outcome,'success');
+});
+test('rank by aggregate, preserve ties', async()=>{
+  const db = fixture([{name:'Test User', hours:'72'}]);
+  const result = await personnelFM(db,parse('2026 en fazla mesai yapan kimdir?'));
+  assert.match(result.answer,/72 saat/);
+  assert.match(db.calls[0]!.sql,/WITH TIES/);
+});
+test('department and global analytics stay on graph',()=>{
+  for (const s of ['Kasım 2026 toplam fazla mesai kaç saat?', 'Departman bazlı fazla mesai', 'Daily Reports fazla mesai']) assert.equal(parse(s),undefined);
+});
+test('rejected spelling does not fetch hours',async()=>{
+  const turns = new PersonnelTurns();
+  const db = fixture([employee]);
+  const suggestion = await personnelFM(db,parse('2026 Okan Serberst fazla mesai var mı?'));
+  turns.remember('a',suggestion.next);
+  assert.equal((await personnelFM(db,turns.take('a','hayır')!)).outcome,'empty');
+  assert.equal(db.calls.length,1);
+});
+test('multiple periods and overlarge rankings cannot silently change scope',async()=>{
+  for (const query of ['Kasım Aralık 2026 Okan Serbest fazla mesai', '2026 en çok mesai yapan 50 kişi'])
+    assert.equal((await personnelFM(fixture(),parse(query))).outcome,'empty');
+});

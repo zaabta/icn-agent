@@ -1,3 +1,4 @@
+import { PersonnelTurns } from './semantic/personnel-fm.js';
 import { BackendTools } from './tools/backend-tools.js';
 import { structuredSelectionSchema, type StructuredSelection } from './conversation/structured-selection.js';
 import { BadRequestException, Inject, Injectable, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common';
@@ -463,6 +464,52 @@ export class AgentService implements OnModuleDestroy {
     }
   }
 
+  private readonly personnelTurns = new PersonnelTurns();
+
+  private personnelKey(principal: AuthPrincipal, conversationId?: string) {
+    return JSON.stringify([principal.tenantId, principal.userId, conversationId]);
+  }
+
+  private async localPersonnel(
+    intent: NonNullable<ReturnType<PersonnelTurns['take']>>,
+    turn: { conversationId: string; assistantMessageId: string },
+    principal: AuthPrincipal, enabled: boolean, startedAt: number,
+    finalize?: () => void,
+  ) {
+    const { tenantId, userId } = principal;
+    const requestId = turn.assistantMessageId;
+    const audit = (action: string) => this.prisma.auditLog.create({
+      data: { tenantId, userId, action, details: { requestId, operation:'personnel_fm' } },
+    });
+    const run = async () => {
+      if (!enabled || !userId || !tenantId || principal.authMethod !== 'jwt' ||
+          tenantId !== process.env.ICN_PERSONNEL_FM_TENANT_ID ||
+          !config.semanticDatabaseUrl || !this.atomicSqlAnalytics?.isReady)
+        return { answer:'Kişisel fazla mesai sorgusu bu çalışma alanında etkin değil.', outcome:'empty' as const, next:undefined };
+      await audit('AI_SQL_ANALYTICS_STARTED');
+      try {
+        const result = await this.atomicSqlAnalytics.personnelOvertime(intent);
+        await audit('AI_SQL_ANALYTICS_COMPLETED');
+        return result;
+      } catch {
+        await audit('AI_SQL_ANALYTICS_FAILED');
+        return { answer:'Personel sorgusu tamamlanamadı. Okuma yetkilerini kontrol edin.', outcome:'failure' as const, next:undefined };
+      }
+    };
+    const { answer, outcome, next } = await run();
+    finalize?.();
+    const executionStatus = outcome === 'failure' ? 'failed' as const : 'completed' as const;
+    const timing = { llmCalls:0, totalMs:Math.round(performance.now()-startedAt), orchestration:0 };
+    await this.saveAssistant(turn.conversationId, requestId, '[Yerel personel yanıtı]', undefined,
+      principal, [], false, executionStatus, [], null, []);
+    await this.persistExecutionLog(requestId, turn.conversationId, '[Personel FM]', principal,
+      { diagnostics:[{event:'local_personnel_fm', outcome}], timing, outcome, executionStatus });
+    this.personnelTurns.remember(this.personnelKey(principal,turn.conversationId), next);
+    return { answer, outcome, executionStatus, requestId, timing, conversationId:turn.conversationId,
+      sources:[], evidenceReferences:[], toolsCalled:['personnel_fm'],
+      citationValidation:'no-evidence' as const, verificationStatus:'not_required' as const };
+  }
+
   private async askLangGraph(
     message: string,
     conversationId: string | undefined,
@@ -479,9 +526,11 @@ export class AgentService implements OnModuleDestroy {
       else omittedDiagnostics++;
       onDiagnostic?.(event);
     };
-    const turn = await this.beginTurn(message, conversationId, principal);
+    const local = this.personnelTurns.take(this.personnelKey(principal,conversationId), message);
+    const turn = await this.beginTurn(local ? '[Personel FM]' : message, conversationId, principal);
     let graph;
     try {
+      if (local) return await this.localPersonnel(local, turn, principal, capabilities?.sqlAnalytics ?? true, startedAt);
       graph = await this.createGraph(principal, runtime, undefined, {
       conversationId: turn.conversationId,
       logicalRequestId: turn.assistantMessageId,
@@ -570,7 +619,8 @@ export class AgentService implements OnModuleDestroy {
       if (diagnostics.length < 100) diagnostics.push(event);
       else omittedDiagnostics++;
     };
-    const turn = await this.beginTurn(message, conversationId, principal);
+    const local = this.personnelTurns.take(this.personnelKey(principal,conversationId), message);
+    const turn = await this.beginTurn(local ? '[Personel FM]' : message, conversationId, principal);
     this.activeRuns.bindConversation(runId, turn.conversationId);
     await write('status', {
       status: 'started',
@@ -581,6 +631,15 @@ export class AgentService implements OnModuleDestroy {
     let timeToFirstTextMs: number | null = null;
     let currentStage = 'graph_creation';
     try {
+      if (local) {
+        const result = await this.localPersonnel(local, turn, principal, true, startedAt,
+          () => this.activeRuns.beginFinalization(runId, abortSignal));
+        await write('sources', { sources:[] });
+        await write('text-delta', { text:result.answer, verification:result.verificationStatus });
+        await write('stage', { stage:result.executionStatus, status:result.executionStatus });
+        await write('done', { ...result, finishObserved:true, telemetry:result.timing });
+        return result;
+      }
       const graph = await this.createGraph(
         principal,
         runtime,
