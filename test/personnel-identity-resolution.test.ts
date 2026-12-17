@@ -86,7 +86,7 @@ test('reported ranking variants use local identity path', async()=>{
     assert.equal(intent.top,top); assert.equal(intent.direction,direction); assert.equal(intent.month,month);
     const db = fixture([{name:'Test User',hours:'12.5'}]);
     assert.match((await personnelFM(db,intent)).answer,/Test User/);
-    assert.deepEqual(db.calls[0]!.values.slice(-3),[direction==='asc',direction==='desc',top]);
+    assert.deepEqual(db.calls[0]!.values.slice(-4),[direction==='asc',direction==='desc',top!==1,top]);
   }
 });
 test('month between possessive name and measure preserves name',()=>{
@@ -117,4 +117,16 @@ test('ranking followup retains period and direction through persisted marker',as
   assert.equal(turns.take('b','İlk 40 kişiyi göster'),undefined);
   const intent = turns.take('a','İlk 40 kişiyi göster')!;
   assert.equal(intent.top,40); assert.equal(intent.month,11); assert.equal(intent.year,2026); assert.equal(intent.direction,'asc');
+});
+
+ test('explicit ranking uses stable unique secondary key, implicit winner preserves ties',async()=>{
+  for (const [query,exact] of [['2026 en fazla mesai yapan 100 personeli göster',true],['2026 en fazla mesai yapan kimdir?',false]] as const) {
+    const db=fixture([{name:'Test User',hours:'2'}]);
+    await personnelFM(db,parse(query));
+    assert.match(db.calls[0]!.sql,/CASE WHEN \?::boolean THEN t.personnel_id END ASC/);
+    assert.equal(db.calls[0]!.values.at(-2),exact);
+  }
+  const turns=new PersonnelTurns();
+  turns.remember('a',parse('2026 en fazla mesai yapan kimdir?'));
+  assert.equal(turns.take('a','İlk 100 kişiyi göster')?.withTies,false);
 });

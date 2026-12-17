@@ -1,5 +1,5 @@
 type Period = { year?: number; month?: number };
-export type Intent = Period & { name?: string; top?: number; direction?: 'asc' | 'desc'; confirm?: string; invalid?: boolean };
+export type Intent = Period & { name?: string; top?: number; direction?: 'asc' | 'desc'; withTies?: boolean; confirm?: string; invalid?: boolean };
 type Result = { answer: string; outcome: 'success' | 'empty' | 'clarification'; next?: Intent };
 type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T> };
 type Person = { id: string; name: string };
@@ -41,7 +41,7 @@ export class PersonnelTurns {
     if (prior && /^(hayir|iptal)$/.test(s)) return {};
     const followup = s.match(/^ilk (\d{1,6}) (?:kisiyi|personeli|kisi|personel)(?: goster)?$/);
     if (prior?.top && !prior.invalid && prior.year && followup)
-      return { ...prior, top: Number(followup[1]) };
+      return { ...prior, top: Number(followup[1]), withTies: false };
     const years = s.match(/\b20\d\d\b/g) ?? [];
     const normalized = s.replace(/\b(20\d\d)['’](?:da|de|ta|te|nin|in)\b/g,'$1');
     const dates = normalized.split(' ').filter(w=>months.includes(w));
@@ -56,7 +56,7 @@ export class PersonnelTurns {
     const fm = /\b(?:fazl[ae] m[ae]sai\w*|fm\w*)\b/;
     if (!fm.test(rest) && !/^en (?:fazla|cok|az) mesai yapan/.test(rest)) return;
     const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,6}) (?:kisi|personel|kisiyi|personeli))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
-    if (rank) return { ...period, top:Number(rank[2] ?? 1), direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
+    if (rank) return { ...period, top:Number(rank[2] ?? 1), withTies: rank[2] === undefined, direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
     const prefix = rest.split(fm)[0]!.trim().replace(/['’](?:in|un|nin|nun)$/,'').trim();
     if (!/^[\p{L}'-]+(?: [\p{L}'-]+){1,4}$/u.test(prefix) ||
         /\b(toplam|personel|personeller|yonetimi|daily|reports|departman|gore|aktif|en|saat|limit|proje|bazli|rapor|unvan|tum)\b/.test(prefix)) return;
@@ -88,10 +88,11 @@ export async function personnelFM(db: Read, intent: Intent): Promise<Result> {
       FROM totals t LEFT JOIN public.personnel p ON p.id=t.personnel_id
       ORDER BY CASE WHEN ${intent.direction === 'asc'}::boolean THEN t.hours END ASC,
         CASE WHEN ${intent.direction !== 'asc'}::boolean THEN t.hours END DESC
+      , CASE WHEN ${!intent.withTies}::boolean THEN t.personnel_id END ASC
       FETCH FIRST ${top} ROWS WITH TIES`;
     if (!rows.length) return empty(label+' için pozitif fazla mesai kaydı bulunamadı.');
-    if (rows.length>MAX_RANK_ROWS || rows.some(r=>!r.name) || new Set(rows.map(r=>fold(r.name!))).size!==rows.length)
-      return empty('Eşitlik veya kişi eşleşmesi nedeniyle sıralama net değil. Dönemi daraltın.');
+    if (rows.length>MAX_RANK_ROWS || (!intent.withTies && rows.length>top) || rows.some(r=>!r.name) || new Set(rows.map(r=>fold(r.name!))).size!==rows.length)
+      return empty('Eşitlik veya kişi eşleşmesi nedeniyle sıralama net değil. Dönemi daraltın veya açık bir kişi sayısı belirtin.');
     return { outcome:'success', next: intent, answer:label+' • '+(intent.direction === 'asc' ? 'En düşük pozitif' : 'En yüksek')+' kayıtlı fazla mesai (Personel Yönetimi)\n'+
       rows.map(r=>'- '+clean(r.name!)+' — '+r.hours+' saat').join('\n') };
   }
