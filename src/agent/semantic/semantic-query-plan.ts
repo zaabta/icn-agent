@@ -11,6 +11,11 @@ export const semanticQueryPlanSchema = z.object({
 }).strict();
 export type SemanticQueryPlan = z.infer<typeof semanticQueryPlanSchema>;
 
+// Only representational limitations may fall back to the validated SQL path.
+export class UnsupportedSemanticPlanError extends Error {
+  constructor() { super('SQL_SEMANTIC_PLAN_UNSUPPORTED'); }
+}
+
 // Compile only the supported aggregate subset. All SQL still passes the existing AST validator.
 export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSchema, relationships: readonly SqlRelationship[], maxRows: number) {
   const fail = (): never => { throw new Error('SQL_SEMANTIC_PLAN_INVALID'); };
@@ -40,12 +45,9 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
     }
     return { sql: `${aliases.get(rel)}.${ident(col)}`, type: entry.type, rel };
   };
-  if (new Set(plan.dimensions).size !== plan.dimensions.length) return fail();
   const dimensions = plan.dimensions.map(resolve);
   const measure = plan.measure;
   const m = measure.column === null ? null : resolve(measure.column);
-  if (measure.operation === 'count' ? m !== null : !m || m.rel !== plan.source || !['integer', 'numeric', 'number'].includes(m.type)) return fail();
-  const aggregate = measure.operation === 'count' ? 'COUNT(*)' : `${measure.operation.toUpperCase()}(${m!.sql})`;
   const parameters: string[] = [];
   const casts: Record<string, string> = { text: 'text', integer: 'integer', numeric: 'numeric', number: 'numeric', boolean: 'boolean', date: 'date', timestamptz: 'timestamptz' };
   const predicates = plan.filters.map(f => {
@@ -54,12 +56,16 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
     parameters.push(f.value);
     return `${c.sql} ${f.operator} $${parameters.length}::${casts[c.type]}`;
   });
+  if (measure.operation === 'count' ? m !== null : !m || m.rel !== plan.source || !['integer', 'numeric', 'number'].includes(m.type)) throw new UnsupportedSemanticPlanError();
+  const aggregate = measure.operation === 'count' ? 'COUNT(*)' : `${measure.operation.toUpperCase()}(${m!.sql})`;
+  if (new Set(plan.dimensions).size !== plan.dimensions.length) throw new UnsupportedSemanticPlanError();
   const labels = plan.dimensions.map((key, i) => `dimension_${i + 1}_${key.split('.').at(-1)!}`.slice(0, 63));
   const projections = dimensions.map((d, i) => `${d.sql} AS ${ident(labels[i]!)}`);
   projections.push(`${aggregate} AS ${measure.operation === 'count' ? 'row_count' : 'measure_value'}`);
   const measureAlias = measure.operation === 'count' ? 'row_count' : 'measure_value';
   const limit = plan.top ?? maxRows;
-  if (!Number.isInteger(limit) || limit < 1 || limit > maxRows || (plan.top !== null && !dimensions.length)) return fail();
+  if (!Number.isInteger(limit) || limit < 1 || limit > maxRows) return fail();
+  if (plan.top !== null && !dimensions.length) throw new UnsupportedSemanticPlanError();
   const ordering = labels.map(label => `${ident(label)} ASC`);
   if (plan.top !== null) ordering.unshift(`${measureAlias} DESC NULLS LAST`);
   const sql = `SELECT ${projections.join(', ')} FROM ${relation(plan.source)} AS s0 ${joins.join(' ')}${predicates.length ? ` WHERE ${predicates.join(' AND ')}` : ''}${dimensions.length ? ` GROUP BY ${dimensions.map(d => d.sql).join(', ')} ORDER BY ${ordering.join(', ')}` : ''} LIMIT ${limit}`;

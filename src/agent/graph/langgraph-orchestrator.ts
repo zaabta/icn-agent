@@ -429,13 +429,14 @@ export function createLangGraphOrchestrator(deps: {
         durationMs: Math.round(performance.now() - startedAt), errorCode: code });
       const unsupportedSql = selection.id === "sql_analytics" && code === "SQL_CAPABILITY_UNAVAILABLE";
       const exhaustedSql = selection.id === "sql_analytics" && code === "SQL_ANALYTICS_FAILED";
-      if (!failure?.recoverable && !exhaustedSql && !unsupportedSql) throw error;
+      const rejectedPlan = selection.id === "sql_analytics" && code === "SQL_SEMANTIC_PLAN_INVALID";
+      if (!failure?.recoverable && !exhaustedSql && !unsupportedSql && !rejectedPlan) throw error;
       return {
         llmCalls: state.llmCalls + takeSqlGenerationCalls(state.requestId),
         attemptedToolCalls: [...state.attemptedToolCalls, key], executionAttempts: state.executionAttempts + 1,
         pendingSelections: [], lastToolFailure: { status: 'failed', toolId: selection.id, code, args: selection.args, recoverable: Boolean(failure?.recoverable), retrySafe: Boolean(failure?.retrySafe) },
         recoveryContext: failure?.recoverable ? { category: failure.category, failedToolId: selection.id, retrySafe: Boolean(failure.retrySafe), attemptedCalls: [...state.attemptedToolCalls, key].slice(-5) } : undefined,
-        sourceLimitations: [...state.sourceLimitations, unsupportedSql ? 'The SQL capability assessment reported a missing required measure, grain, source or relationship. No SQL result was produced; explain the limitation without claiming verified absence across other sources.' : exhaustedSql ? 'The authorized SQL tool could not produce a validated query within its retry budget.' : 'An authorized tool could not retrieve data because the upstream service or network was unavailable.'],
+        sourceLimitations: [...state.sourceLimitations, rejectedPlan ? 'The semantic plan failed validation. No SQL result was produced; do not infer a numeric answer or absence of records.' : unsupportedSql ? 'The SQL capability assessment reported a missing required measure, grain, source or relationship. No SQL result was produced; explain the limitation without claiming verified absence across other sources.' : exhaustedSql ? 'The authorized SQL tool could not produce a validated query within its retry budget.' : 'An authorized tool could not retrieve data because the upstream service or network was unavailable.'],
         terminationReason: failure?.recoverable ? undefined : 'tool_execution_failed',
       };
     }

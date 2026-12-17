@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { HumanMessage, SystemMessage } from '@langchain/core/messages';
 import { z } from 'zod';
 import { classifyProviderError } from '../graph/provider-errors.js';
-import { compileSemanticQueryPlan, semanticQueryPlanSchema } from './semantic-query-plan.js';
+import { UnsupportedSemanticPlanError, compileSemanticQueryPlan, semanticQueryPlanSchema } from './semantic-query-plan.js';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
 import type { PrivacyGateway } from '../../privacy/privacy-gateway.js';
 import { createLangGraphModel } from '../graph/model-factory.js';
@@ -136,7 +136,7 @@ export async function runAtomicSqlQuestion(input: {
       const planModel = baseModel.withStructuredOutput(semanticPlanEnvelope, { strict: false, includeRaw: true });
       beforeGeneration();
       output = await input.privacy.invoke(planModel, [
-        new SystemMessage(`Return planJson as a JSON string, or the string null for unsupported or complex requests. The JSON object has source, dimensions (array of fully qualified schema.relation.column), measure (operation count/sum/avg/min/max and column, null for count), filters (array of objects, never strings or tuples; each object has exactly column, operator, value), top (integer or null). Each filter must have the shape {"column":"schema.relation.column","operator":"=","value":"example"}. Use fully qualified authorized columns, operators =, <>, <, >, <=, >=, and string values even for numbers or dates. Use [] when no filters are needed. The example is syntax only, not a requested filter. Only simple row counts and single numeric aggregates with direct dimensions and conjunctive comparisons are supported. Use the measure relation as source. Do not add filters not requested or established by scope. Return null for distinct counts, comparisons of aggregates, complex joins, or other unsupported semantics. ${generationContract}\n${sharedSqlContext}`),
+        new SystemMessage(`Return planJson as a JSON string, or the string null for unsupported or complex requests. The JSON object has source, dimensions (array of fully qualified schema.relation.column), measure (operation count/sum/avg/min/max and column, null for count), filters (array of objects, never strings or tuples; each object has exactly column, operator, value), top (integer or null). Each filter must have the shape {"column":"schema.relation.column","operator":"=","value":"example"}. Use fully qualified authorized columns, operators =, <>, <, >, <=, >=, and string values even for numbers or dates. Use [] when no filters are needed. The example is syntax only, not a requested filter. Only simple row counts and single numeric aggregates with direct dimensions and conjunctive comparisons are supported. Use the measure relation as source. For a single ungrouped total set dimensions to [] and top to null. Do not add filters not requested or established by scope. Return null for distinct counts, comparisons of aggregates, complex joins, or other unsupported semantics. ${generationContract}\n${sharedSqlContext}`),
         question,
       ], { signal }, 'planner', input.runtime, trustedMetadata);
     } catch (error) {
@@ -156,7 +156,19 @@ export async function runAtomicSqlQuestion(input: {
     const plan = semanticQueryPlanSchema.safeParse(json);
     if (!plan.success) { console.info(JSON.stringify({ event: 'atomic_sql_semantic_plan_validation', requestId: input.requestId, issues: plan.error.issues.map(issue => ({ path: issue.path.map(part => typeof part === 'number' ? part : ['source', 'dimensions', 'measure', 'operation', 'column', 'filters', 'operator', 'value', 'top'].includes(String(part)) ? part : 'unknown'), code: issue.code })) })); diagnostic('invalid_plan'); return undefined; }
     // Invalid or unauthorized compiler inputs fail closed, not through fallback.
-    const compiled = sqlCandidateSchema.parse(compileSemanticQueryPlan(plan.data, catalog, relationships, capabilities.maxRows));
+    let compiled: z.infer<typeof sqlCandidateSchema>;
+    try {
+      compiled = sqlCandidateSchema.parse(compileSemanticQueryPlan(plan.data, catalog, relationships, capabilities.maxRows));
+    } catch (error) {
+      if (error instanceof UnsupportedSemanticPlanError) {
+        diagnostic('compiler_unsupported_subset');
+        return undefined;
+      }
+      if (error instanceof Error && error.message === 'SQL_SEMANTIC_PLAN_INVALID') {
+        console.info(JSON.stringify({ event: 'atomic_sql_semantic_plan_rejected', requestId: input.requestId, reason: 'compiler_validation' }));
+      }
+      throw error;
+    }
     console.info(JSON.stringify({ event: 'atomic_sql_semantic_plan_compiled', requestId: input.requestId }));
     return compiled;
   };

@@ -11,9 +11,10 @@ test('a repeated SQL candidate gets one bounded generation recovery before execu
   let llmCalls = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
-      if (schema.shape?.decision) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+      if (schema.shape?.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       queryCalls++;
       return { parsed: {
+        decision: 'query', reason: null,
         sql: queryCalls < 3
           ? 'SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f LIMIT 1'
           : 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1',
@@ -54,7 +55,7 @@ test('LLM SQL review rejects a candidate before execution and repairs it', async
   const reviewPrompts: string[] = [];
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
-      if (schema.shape?.decision) {
+      if (schema.shape?.resultScope) {
         checkerCalls++;
         reviewPrompts.push(JSON.stringify(messages));
         return { parsed: { decision: checkerCalls === 1 ? 'reject' : 'accept', resultScope: 'all_matching', issueCodes: ['requested_measure_not_projected'],
@@ -62,7 +63,7 @@ test('LLM SQL review rejects a candidate before execution and repairs it', async
       }
       queryCalls++;
       generationPrompts.push(JSON.stringify(messages));
-      return { parsed: { sql: queryCalls === 1
+      return { parsed: { decision: 'query', reason: null, sql: queryCalls === 1
         ? 'SELECT count(*) AS people FROM public.personnel p LIMIT 1'
         : 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),
@@ -94,12 +95,12 @@ test('prevalidates SQL security before sending a candidate to the LLM reviewer',
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
-      if (schema.shape?.decision) {
+      if (schema.shape?.resultScope) {
         checkerCalls++;
         return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       }
       queryCalls++;
-      return { parsed: { sql: queryCalls === 1
+      return { parsed: { decision: 'query', reason: null, sql: queryCalls === 1
         ? 'SELECT f.personnel_id AS person_id FROM public.fm_monthly_records f LIMIT 1'
         : 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),
@@ -122,26 +123,25 @@ test('rejects unresolved privacy references before SQL review or database execut
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
-      if (schema.shape?.decision) {
+      if (schema.shape?.resultScope) {
         checkerCalls++;
         return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       }
       queryCalls++;
-      return { parsed: { sql: queryCalls === 1
+      return { parsed: { decision: 'query', reason: null, sql: queryCalls === 1
         ? 'SELECT count(*) AS people FROM [FR_unknown_reference] p LIMIT 1'
         : 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),
   };
-  const result = await runAtomicSqlQuestion({
+  await assert.rejects(runAtomicSqlQuestion({
     service: { getSchemaCatalog: () => ATOMIC_SQL_SCHEMA, getRelationships: () => getApprovedSqlRelationships(),
       execute: async () => { executions++; return { columns: [{ name: 'reports', type: 'integer' }], rows: [{ reports: 4 }], rowCount: 1 }; } } as any,
     question: 'Report count', history: [], runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
     requestId: 'sql-unresolved-reference-test', signal: new AbortController().signal, privacy: createPrivacyGateway(), model,
-  });
-  assert.equal(result.rows[0]?.reports, 4);
-  assert.equal(queryCalls, 2);
-  assert.equal(checkerCalls, 1);
-  assert.equal(executions, 1);
+  }), { code: 'SQL_PRIVACY_REFERENCE_UNRESOLVED' });
+  assert.equal(queryCalls, 1);
+  assert.equal(checkerCalls, 0);
+  assert.equal(executions, 0);
 });
 
 test('repairs deterministic SQL validation failures without forwarding parameter values', async () => {
@@ -151,12 +151,14 @@ test('repairs deterministic SQL validation failures without forwarding parameter
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
       seenPrompts.push(JSON.stringify(messages));
-      if (schema.shape?.decision) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+      if (schema.shape?.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       generatedQueries++;
       return { parsed: generatedQueries === 1 ? {
+        decision: 'query', reason: null,
         sql: 'SELECT sum(f.total_fm_hours) AS hours FROM public.fm_monthly_records f WHERE f.year = $1::integer LIMIT 1',
         parameters: ['secret-parameter-sentinel'],
       } : {
+        decision: 'query', reason: null,
         sql: 'SELECT (sum(f.total_fm_hours)::numeric / NULLIF(sum(f.total_fm_hours)::numeric, $1::numeric)) * $2::numeric AS share FROM public.fm_monthly_records f LIMIT 1',
         parameters: ['0', '100'],
       } };
@@ -195,9 +197,9 @@ test('does not retry non-SQL execution failures', async () => {
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
-      if (schema.shape?.decision) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+      if (schema.shape?.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       queryCalls++;
-      return { parsed: { sql: 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
+      return { parsed: { decision: 'query', reason: null, sql: 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),
   };
   await assert.rejects(runAtomicSqlQuestion({
