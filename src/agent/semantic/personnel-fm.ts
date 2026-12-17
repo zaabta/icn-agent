@@ -3,6 +3,7 @@ export type Intent = Period & { name?: string; top?: number; direction?: 'asc' |
 type Result = { answer: string; outcome: 'success' | 'empty' | 'clarification'; next?: Intent };
 type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T> };
 type Person = { id: string; name: string };
+const MAX_RANK_ROWS = 100;
 const months = 'ocak subat mart nisan mayis haziran temmuz agustos eylul ekim kasim aralik'.split(' ');
 const fold = (s: string) => s.toLowerCase().replace(/ı/g,'i').normalize('NFD')
   .replace(/\p{M}/gu,'').replace(/\s+/g,' ').trim();
@@ -38,6 +39,9 @@ export class PersonnelTurns {
       return { ...prior, name: prior.confirm, confirm: undefined };
     }
     if (prior && /^(hayir|iptal)$/.test(s)) return {};
+    const followup = s.match(/^ilk (\d{1,6}) (?:kisiyi|personeli|kisi|personel)(?: goster)?$/);
+    if (prior?.top && !prior.invalid && prior.year && followup)
+      return { ...prior, top: Number(followup[1]) };
     const years = s.match(/\b20\d\d\b/g) ?? [];
     const normalized = s.replace(/\b(20\d\d)['’](?:da|de|ta|te|nin|in)\b/g,'$1');
     const dates = normalized.split(' ').filter(w=>months.includes(w));
@@ -46,12 +50,12 @@ export class PersonnelTurns {
     const rest = normalized.split(' ').filter(w=>!months.includes(w) && !/^20\d\d$/.test(w)).join(' ')
       .replace(/\b(?:adi ve soyadi|ad ve soyad|isimleriyle|isimleri)\b/g,' ')
       .replace(/\b(yilinda|yili|icin|ayinda|ayi|ayini bilmiyorum|tum yil)\b/g,' ').replace(/\s+/g,' ').trim();
-    const invalid = years.length>1 || dates.length>1 || /\d/.test(rest.replace(/\b\d{1,2} (kisi|personel)\b/,''));
+    const invalid = years.length>1 || dates.length>1 || /\d/.test(rest.replace(/\b\d{1,6} (kisi|personel|kisiyi|personeli)\b/,''));
     if (prior && !rest && (period.year || period.month)) return { ...prior,
       year:period.year ?? prior.year, month:period.month ?? prior.month, invalid };
     const fm = /\b(?:fazl[ae] m[ae]sai\w*|fm\w*)\b/;
     if (!fm.test(rest) && !/^en (?:fazla|cok|az) mesai yapan/.test(rest)) return;
-    const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,2}) (?:kisi|personel))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
+    const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,6}) (?:kisi|personel|kisiyi|personeli))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
     if (rank) return { ...period, top:Number(rank[2] ?? 1), direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
     const prefix = rest.split(fm)[0]!.trim().replace(/['’](?:in|un|nin|nun)$/,'').trim();
     if (!/^[\p{L}'-]+(?: [\p{L}'-]+){1,4}$/u.test(prefix) ||
@@ -65,8 +69,8 @@ export class PersonnelTurns {
 
 export async function personnelFM(db: Read, intent: Intent): Promise<Result> {
   const { year, month, top, name } = intent;
-  if (intent.invalid || (top !== undefined && (top<1 || top>20)))
-    return empty('Tek bir yıl ve isteğe bağlı ay belirtin. Sıralama en fazla 20 kişidir.');
+  if (intent.invalid || (top !== undefined && (top<1 || top>MAX_RANK_ROWS)))
+    return empty('Tek bir yıl ve isteğe bağlı ay belirtin. Sıralama en fazla 100 kişidir.');
   if (!name && !top) return empty('Sorgu iptal edildi.');
   if (!year) return ask('Hangi yıl? Ayı bilmiyorsanız yalnızca yılı yazabilirsiniz.',intent);
   const label = month ? year+'-'+String(month).padStart(2,'0') : String(year);
@@ -86,9 +90,9 @@ export async function personnelFM(db: Read, intent: Intent): Promise<Result> {
         CASE WHEN ${intent.direction !== 'asc'}::boolean THEN t.hours END DESC
       FETCH FIRST ${top} ROWS WITH TIES`;
     if (!rows.length) return empty(label+' için pozitif fazla mesai kaydı bulunamadı.');
-    if (rows.length>20 || rows.some(r=>!r.name) || new Set(rows.map(r=>fold(r.name!))).size!==rows.length)
+    if (rows.length>MAX_RANK_ROWS || rows.some(r=>!r.name) || new Set(rows.map(r=>fold(r.name!))).size!==rows.length)
       return empty('Eşitlik veya kişi eşleşmesi nedeniyle sıralama net değil. Dönemi daraltın.');
-    return { outcome:'success', answer:label+' • '+(intent.direction === 'asc' ? 'En düşük pozitif' : 'En yüksek')+' kayıtlı fazla mesai (Personel Yönetimi)\n'+
+    return { outcome:'success', next: intent, answer:label+' • '+(intent.direction === 'asc' ? 'En düşük pozitif' : 'En yüksek')+' kayıtlı fazla mesai (Personel Yönetimi)\n'+
       rows.map(r=>'- '+clean(r.name!)+' — '+r.hours+' saat').join('\n') };
   }
   if (!name) return empty('Ad ve soyad gerekli.');

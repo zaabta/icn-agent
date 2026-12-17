@@ -58,7 +58,7 @@ test('rejected spelling does not fetch hours',async()=>{
   assert.equal(db.calls.length,1);
 });
 test('multiple periods and overlarge rankings cannot silently change scope',async()=>{
-  for (const query of ['Kasım Aralık 2026 Okan Serbest fazla mesai', '2026 en çok mesai yapan 50 kişi'])
+  for (const query of ['Kasım Aralık 2026 Okan Serbest fazla mesai', '2026 en çok mesai yapan 101 kişi'])
     assert.equal((await personnelFM(fixture(),parse(query))).outcome,'empty');
 });
 
@@ -92,4 +92,29 @@ test('reported ranking variants use local identity path', async()=>{
 test('month between possessive name and measure preserves name',()=>{
   const intent = parse("- Okan Serbest'in Ekim 2026 fazla mesaisi kaç saat?");
   assert.equal(intent.name,'okan serbest'); assert.equal(intent.month,10);
+});
+
+
+test('dynamic ranking limits and accusative forms stay local', async()=>{
+  for (const n of [1,10,20,40,50,100]) {
+    const intent = parse(`2026 yılında en fazla mesai yapan ${n} personeli göster.`);
+    assert.equal(intent.top,n);
+    assert.equal(intent.invalid,false);
+    const db = fixture(Array.from({length:n},(_,i)=>({name:`Test ${String.fromCharCode(65+Math.floor(i/26))}${String.fromCharCode(65+i%26)}`,hours:'12.5'})));
+    const result = await personnelFM(db,intent);
+    assert.equal(result.outcome,'success');
+    assert.equal(db.calls[0]!.values.at(-1),n);
+    assert.equal(result.answer.split('\n').length,n+1);
+  }
+  const db = fixture();
+  assert.equal((await personnelFM(db,parse('2026 en fazla mesai yapan 101 personeli göster'))).outcome,'empty');
+  assert.equal(db.calls.length,0);
+});
+test('ranking followup retains period and direction through persisted marker',async()=>{
+  const result = await personnelFM(fixture([{name:'Test User',hours:'2'}]),parse('Kasım 2026 en az fazla mesai yapan kimdir?'));
+  const turns = new PersonnelTurns();
+  turns.remember('a',pendingPersonnelMessage(personnelMessageMarker(result.next)));
+  assert.equal(turns.take('b','İlk 40 kişiyi göster'),undefined);
+  const intent = turns.take('a','İlk 40 kişiyi göster')!;
+  assert.equal(intent.top,40); assert.equal(intent.month,11); assert.equal(intent.year,2026); assert.equal(intent.direction,'asc');
 });
