@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PersonnelTurns, personnelFM } from '../src/agent/semantic/personnel-fm.js';
+import { PersonnelTurns, personnelFM, personnelMessageMarker, isPersonnelMessage, pendingPersonnelMessage } from '../src/agent/semantic/personnel-fm.js';
 
 const employee = { id:'private-key', name:'Okan Serbest' };
 const parse = (message:string) => new PersonnelTurns().take('a',message)!;
@@ -60,4 +60,18 @@ test('rejected spelling does not fetch hours',async()=>{
 test('multiple periods and overlarge rankings cannot silently change scope',async()=>{
   for (const query of ['Kasım Aralık 2026 Okan Serbest fazla mesai', '2026 en çok mesai yapan 50 kişi'])
     assert.equal((await personnelFM(fixture(),parse(query))).outcome,'empty');
+});
+
+test('persisted clarification survives a fresh turn resolver', async()=>{
+  const first = await personnelFM(fixture(),parse('Okan Serberst fazla mesai var mı?'));
+  const marker = JSON.parse(JSON.stringify(personnelMessageMarker(first.next)));
+  const fresh = new PersonnelTurns();
+  fresh.remember('a',pendingPersonnelMessage(marker));
+  const intent = fresh.take('a','2026, ayını bilmiyorum.');
+  assert.equal(intent?.name,'okan serberst');
+  assert.equal(intent?.year,2026);
+  assert.equal(intent?.month,undefined);
+  assert.equal(isPersonnelMessage(marker),true);
+  assert.equal(isPersonnelMessage({}),false);
+  assert.equal(pendingPersonnelMessage({...marker,expiresAt:0}),undefined);
 });

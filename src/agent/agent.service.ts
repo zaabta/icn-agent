@@ -1,4 +1,4 @@
-import { PersonnelTurns } from './semantic/personnel-fm.js';
+import { PersonnelTurns, personnelMessageMarker, isPersonnelMessage, pendingPersonnelMessage } from './semantic/personnel-fm.js';
 import { BackendTools } from './tools/backend-tools.js';
 import { structuredSelectionSchema, type StructuredSelection } from './conversation/structured-selection.js';
 import { BadRequestException, Inject, Injectable, NotFoundException, OnModuleDestroy, Optional } from '@nestjs/common';
@@ -264,7 +264,7 @@ export class AgentService implements OnModuleDestroy {
         role: 'assistant',
         conversation: { tenantId: principal.tenantId, ownerId: principal.userId, deletedAt: null },
       },
-      select: { id: true, conversationId: true, content: true, status: true, createdAt: true },
+      select: { id: true, conversationId: true, content: true, status: true, createdAt: true, structuredSelection: true },
     });
     if (!answer || answer.status !== 'completed') throw new NotFoundException('ANSWER_NOT_FOUND');
 
@@ -300,8 +300,8 @@ export class AgentService implements OnModuleDestroy {
         conversationId: answer.conversationId,
         messageId: answer.id,
         vote,
-        question: questionText,
-        answer: answer.content,
+        question: isPersonnelMessage(answer.structuredSelection) ? '[Personel FM]' : questionText,
+        answer: isPersonnelMessage(answer.structuredSelection) ? '[Yerel personel yanıtı]' : answer.content,
         executionLog: JSON.parse(JSON.stringify(executionLog ?? { diagnostics: [], timing: null, outcome: null, executionStatus: null })) as Prisma.InputJsonValue,
         usage: JSON.parse(JSON.stringify(usage)) as Prisma.InputJsonValue,
       },
@@ -470,6 +470,20 @@ export class AgentService implements OnModuleDestroy {
     return JSON.stringify([principal.tenantId, principal.userId, conversationId]);
   }
 
+  private async resolvePersonnelTurn(principal: AuthPrincipal, conversationId: string | undefined, message: string) {
+    const key = this.personnelKey(principal, conversationId);
+    if (conversationId) {
+      const latest = await this.prisma.message.findFirst({
+        where: { conversationId, conversation: { tenantId: principal.tenantId, ownerId: principal.userId, deletedAt: null } },
+        orderBy: [{ createdAt: 'desc' }, { role: 'asc' }, { id: 'desc' }],
+        select: { role: true, status: true, structuredSelection: true },
+      });
+      this.personnelTurns.remember(key, latest?.role === 'assistant' && latest.status === 'completed'
+        ? pendingPersonnelMessage(latest.structuredSelection) : undefined);
+    }
+    return this.personnelTurns.take(key, message);
+  }
+
   private async localPersonnel(
     intent: NonNullable<ReturnType<PersonnelTurns['take']>>,
     turn: { conversationId: string; assistantMessageId: string },
@@ -500,8 +514,8 @@ export class AgentService implements OnModuleDestroy {
     finalize?.();
     const executionStatus = outcome === 'failure' ? 'failed' as const : 'completed' as const;
     const timing = { llmCalls:0, totalMs:Math.round(performance.now()-startedAt), orchestration:0 };
-    await this.saveAssistant(turn.conversationId, requestId, '[Yerel personel yanıtı]', undefined,
-      principal, [], false, executionStatus, [], null, []);
+    await this.saveAssistant(turn.conversationId, requestId, answer, undefined,
+      principal, [], false, executionStatus, [], null, [], personnelMessageMarker(next));
     await this.persistExecutionLog(requestId, turn.conversationId, '[Personel FM]', principal,
       { diagnostics:[{event:'local_personnel_fm', outcome}], timing, outcome, executionStatus });
     this.personnelTurns.remember(this.personnelKey(principal,turn.conversationId), next);
@@ -526,8 +540,8 @@ export class AgentService implements OnModuleDestroy {
       else omittedDiagnostics++;
       onDiagnostic?.(event);
     };
-    const local = this.personnelTurns.take(this.personnelKey(principal,conversationId), message);
-    const turn = await this.beginTurn(local ? '[Personel FM]' : message, conversationId, principal);
+    const local = await this.resolvePersonnelTurn(principal, conversationId, message);
+    const turn = await this.beginTurn(message, conversationId, principal, Boolean(local));
     let graph;
     try {
       if (local) return await this.localPersonnel(local, turn, principal, capabilities?.sqlAnalytics ?? true, startedAt);
@@ -619,8 +633,8 @@ export class AgentService implements OnModuleDestroy {
       if (diagnostics.length < 100) diagnostics.push(event);
       else omittedDiagnostics++;
     };
-    const local = this.personnelTurns.take(this.personnelKey(principal,conversationId), message);
-    const turn = await this.beginTurn(local ? '[Personel FM]' : message, conversationId, principal);
+    const local = await this.resolvePersonnelTurn(principal, conversationId, message);
+    const turn = await this.beginTurn(message, conversationId, principal, Boolean(local));
     this.activeRuns.bindConversation(runId, turn.conversationId);
     await write('status', {
       status: 'started',
@@ -775,6 +789,7 @@ export class AgentService implements OnModuleDestroy {
     message: string,
     conversationId: string | undefined,
     principal: AuthPrincipal,
+    localPersonnel = false,
   ): Promise<{
     conversationId: string;
     assistantMessageId: string;
@@ -828,7 +843,7 @@ export class AgentService implements OnModuleDestroy {
     });
     const [, assistantMessage] = await this.prisma.$transaction([
       this.prisma.message.create({
-        data: { conversationId: conversation.id, role: 'user', content: message },
+        data: { conversationId: conversation.id, role: 'user', content: message, ...(localPersonnel ? { structuredSelection: personnelMessageMarker() as Prisma.InputJsonValue } : {}) },
       }),
       this.prisma.message.create({
         data: {
@@ -837,12 +852,13 @@ export class AgentService implements OnModuleDestroy {
           content: '',
           status: 'processing',
           stage: 'thinking',
+          ...(localPersonnel ? { structuredSelection: personnelMessageMarker() as Prisma.InputJsonValue } : {}),
         },
       }),
       this.prisma.conversation.update({ where: { id: conversation.id }, data: { updatedAt: new Date() } }),
     ]);
     const prompt = history
-      .filter((item) => item.role !== 'assistant' || item.content.trim())
+      .filter((item) => !isPersonnelMessage(item.structuredSelection) && (item.role !== 'assistant' || item.content.trim()))
       .reverse()
       .map((item) => ({
         role: item.role === 'assistant' ? ('assistant' as const) : ('user' as const),
@@ -851,7 +867,7 @@ export class AgentService implements OnModuleDestroy {
     prompt.push({ role: 'user', content: message });
     const storedSelection = context
       ? context.activeSelection
-      : history.find((item) => item.role === 'assistant' && item.structuredSelection)?.structuredSelection;
+      : history.find((item) => item.role === 'assistant' && item.structuredSelection && !isPersonnelMessage(item.structuredSelection))?.structuredSelection;
     const previous = structuredSelectionSchema.safeParse(storedSelection);
     const contextEntities = conversationEntitiesSchema.safeParse(context?.entities);
     const evidenceRefs = conversationEvidenceReferencesSchema.safeParse(context?.evidenceRefs);
@@ -1019,6 +1035,7 @@ export class AgentService implements OnModuleDestroy {
     evidenceReferences: AgentStreamResult['evidenceReferences'] = [],
     pendingToolCall?: PendingToolCall | null,
     toolEvidence?: CachedToolEvidence[],
+    localMarker?: ReturnType<typeof personnelMessageMarker>,
   ) {
     const contextModel = (this.prisma as unknown as { conversationContext?: { upsert?: unknown } })
       .conversationContext;
@@ -1031,7 +1048,7 @@ export class AgentService implements OnModuleDestroy {
             status,
             stage: status === 'failed' ? 'failed' : null,
             evidenceReferences: (status === 'completed' ? evidenceReferences : []) as unknown as Prisma.InputJsonValue,
-            ...(selection ? { structuredSelection: selection } : {}),
+            ...(localMarker ? { structuredSelection: localMarker as Prisma.InputJsonValue } : selection ? { structuredSelection: selection } : {}),
           },
         });
         await transaction.conversation.update({
@@ -1043,7 +1060,7 @@ export class AgentService implements OnModuleDestroy {
             transaction,
             conversationId,
             principal,
-            content,
+            localMarker ? '[Yerel personel yanıtı]' : content,
             sources,
             selection,
             preserveConversationContext,
@@ -1067,7 +1084,7 @@ export class AgentService implements OnModuleDestroy {
           status,
           stage: status === 'failed' ? 'failed' : null,
           evidenceReferences: (status === 'completed' ? evidenceReferences : []) as unknown as Prisma.InputJsonValue,
-          ...(selection ? { structuredSelection: selection } : {}),
+          ...(localMarker ? { structuredSelection: localMarker as Prisma.InputJsonValue } : selection ? { structuredSelection: selection } : {}),
         },
       }),
       this.prisma.conversation.update({ where: { id: conversationId }, data: { updatedAt: new Date() } }),

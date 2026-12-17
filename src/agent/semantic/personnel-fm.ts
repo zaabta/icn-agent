@@ -1,5 +1,5 @@
 type Period = { year?: number; month?: number };
-type Intent = Period & { name?: string; top?: number; confirm?: string; invalid?: boolean };
+export type Intent = Period & { name?: string; top?: number; confirm?: string; invalid?: boolean };
 type Result = { answer: string; outcome: 'success' | 'empty' | 'clarification'; next?: Intent };
 type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T> };
 type Person = { id: string; name: string };
@@ -111,4 +111,18 @@ export async function personnelFM(db: Read, intent: Intent): Promise<Result> {
   return { outcome:'success', answer:clean(person.name)+' — '+label+' • Personel Yönetimi\n\n'+
     'Kayıtlı toplam fazla mesai: '+rows[0]!.total+' saat.'+
     (month ? '' : '\n\nKayıt bulunan aylar: '+rows.map(r=>r.month+'. ay: '+r.hours+' saat').join(', ')) };
+}
+
+// Local-only message metadata: never include these turns in model history.
+export function personnelMessageMarker(next?: Intent) {
+  return { localPersonnelFM: true as const, ...(next ? { pending: Object.fromEntries(Object.entries(next).filter(([, value]) => value !== undefined)) as Intent, expiresAt: Date.now()+300000 } : {}) };
+}
+export function isPersonnelMessage(value: unknown): boolean {
+  return !!value && typeof value === 'object' && (value as Record<string, unknown>).localPersonnelFM === true;
+}
+export function pendingPersonnelMessage(value: unknown): Intent | undefined {
+  if (!isPersonnelMessage(value)) return;
+  const marker = value as { pending?: Intent; expiresAt?: number };
+  if (typeof marker.expiresAt !== 'number' || marker.expiresAt <= Date.now()) return;
+  return marker.pending;
 }
