@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderCompleteRows } from '../src/agent/semantic/result-renderer.js';
+import { renderCompleteRows, renderVerifiedScalar } from '../src/agent/semantic/result-renderer.js';
 const fixture = () => {
   const rows = Array.from({length: 40}, (_, i) => ({ name: `D${i}`, hours: '225' }));
   return { raw: { rows, rowCount: 40, columns: [{name:'name'}, {name:'hours'}], resultScope:'all_matching', limitReached:false },
@@ -18,4 +18,13 @@ test('renders protected data only and respects redaction', () => {
 test('rejects unknown fields and unresolved references', () => {
   const f = fixture(); assert.equal(renderCompleteRows({...f, fields:['unknown']}), undefined);
   assert.equal(renderCompleteRows({...f, restore: () => 'ICNCELL_T1_1_1_END'}), undefined);
+});
+
+test('verified scalar preserves aggregate rather than row count', () => {
+  const rows = [{ total_hours: '740725.25' }];
+  const input = { raw: { rows, rowCount: 1, columns: [{name:'total_hours',type:'number',classification:'AGGREGATE'}], resultScope:'all_matching',limitReached:false }, protectedResult:{rows}, fields:[], authorized:true, restore:(v:unknown)=>v };
+  assert.match(renderVerifiedScalar(input)!, /740725\.25/);
+  assert.equal(renderVerifiedScalar({...input,restore:()=> '1'}),undefined);
+  assert.equal(renderVerifiedScalar({...input,authorized:false}),undefined);
+  assert.equal(renderVerifiedScalar({...input,restore:()=> '[REDACTED]'}),undefined);
 });

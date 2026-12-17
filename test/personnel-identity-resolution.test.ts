@@ -130,3 +130,10 @@ test('ranking followup retains period and direction through persisted marker',as
   turns.remember('a',parse('2026 en fazla mesai yapan kimdir?'));
   assert.equal(turns.take('a','İlk 100 kişiyi göster')?.withTies,false);
 });
+
+test('annual individual total wording stays local',()=>{
+  const intent = parse("Okan Serbest'in 2026 yılında toplam fazla mesaisi kaç saat?");
+  assert.equal(intent?.name,'okan serbest');
+  assert.equal(intent?.year,2026);
+  assert.equal(intent?.invalid,false);
+});

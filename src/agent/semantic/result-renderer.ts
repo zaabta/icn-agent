@@ -74,3 +74,19 @@ export function renderLocalScalar(kind: string, restored: unknown, presentation?
   }
   return `**${labels[kind]}:** ${restored}${kind === 'percentage' ? '%' : ''}`;
 }
+
+// A single aggregate cell is already calculated by SQL; never count its rows.
+export function renderVerifiedScalar(input: Parameters<typeof renderCompleteRows>[0]): string | undefined {
+  const { raw, protectedResult, restore } = input;
+  if (!input.authorized || raw?.resultScope !== 'all_matching' || raw.limitReached !== false || raw.contextTruncated ||
+      raw.rowCount !== 1 || raw.rows?.length !== 1 || raw.columns?.length !== 1 || protectedResult?.rows?.length !== 1) return;
+  const column = raw.columns[0];
+  if (column.classification !== 'AGGREGATE' || !['number', 'integer'].includes(column.type)) return;
+  const field = column.name;
+  if (!Object.hasOwn(protectedResult.rows[0], field)) return;
+  const value = restore(protectedResult.rows[0][field]);
+  const original = raw.rows[0][field];
+  if (value === null && original === null) return input.presentation?.locale === 'tr' ? 'Doğrulanmış sayısal değer bulunamadı.' : 'No verified numeric value.';
+  if (!['string', 'number'].includes(typeof value) || !/^-?\d+(?:\.\d+)?$/.test(String(value)) || String(value) !== String(original)) return;
+  return renderCompleteRows({ ...input, fields: [field] });
+}

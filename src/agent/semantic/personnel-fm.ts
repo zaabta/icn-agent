@@ -57,11 +57,11 @@ export class PersonnelTurns {
     if (!fm.test(rest) && !/^en (?:fazla|cok|az) mesai yapan/.test(rest)) return;
     const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,6}) (?:kisi|personel|kisiyi|personeli))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
     if (rank) return { ...period, top:Number(rank[2] ?? 1), withTies: rank[2] === undefined, direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
-    const prefix = rest.split(fm)[0]!.trim().replace(/['’](?:in|un|nin|nun)$/,'').trim();
+    const prefix = rest.split(fm)[0]!.trim().replace(/\s+toplam$/,'').replace(/['’](?:in|un|nin|nun)$/,'').trim();
     if (!/^[\p{L}'-]+(?: [\p{L}'-]+){1,4}$/u.test(prefix) ||
         /\b(toplam|personel|personeller|yonetimi|daily|reports|departman|gore|aktif|en|saat|limit|proje|bazli|rapor|unvan|tum)\b/.test(prefix)) return;
     const tail = rest.split(fm)[1]?.trim() ?? '';
-    if (!/^(?:var mi|kac saat(?:tir)?|nedir|ne kadar|ne kader|toplam(?:i)?|goster|yapti mi|yapmis mi|)$/.test(tail))
+    if (!/^(?:var mi|(?:toplam )?kac saat(?:tir)?|nedir|ne kadar|ne kader|toplam(?:i)?|goster|yapti mi|yapmis mi|)$/.test(tail))
       return { invalid:true };
     return { ...period, name:prefix, invalid };
   }
