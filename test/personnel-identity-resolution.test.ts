@@ -137,3 +137,26 @@ test('annual individual total wording stays local',()=>{
   assert.equal(intent?.year,2026);
   assert.equal(intent?.invalid,false);
 });
+
+test('short individual request retains identity across period clarification and successful followup', async()=>{
+  const turns = new PersonnelTurns();
+  const first = await personnelFM(fixture(),turns.take('a','Test User fazla mesaisi kaç?')!);
+  assert.equal(first.outcome,'clarification');
+  assert.equal(first.next?.name,'test user');
+  const fresh = new PersonnelTurns();
+  fresh.remember('a',pendingPersonnelMessage(personnelMessageMarker(first.next)));
+  const intent = fresh.take('a','kısım 2026')!;
+  assert.equal(intent.month,11); assert.equal(intent.year,2026);
+  const result = await personnelFM(fixture([{id:'private-key',name:'Test User'}],[{month:11,hours:'12.5',total:'12.5'}]),intent);
+  assert.equal(result.outcome,'success');
+  fresh.remember('a',pendingPersonnelMessage(personnelMessageMarker(result.next)));
+  const next = fresh.take('a','Peki Ekim ayında?')!;
+  assert.equal(next.name,'test user'); assert.equal(next.year,2026); assert.equal(next.month,10);
+});
+test('quoted name and informal question remain local without inheriting another identity',()=>{
+  const turns = new PersonnelTurns();
+  turns.remember('a',parse('2026 Okan Serbest fazla mesai kaç saat?'));
+  const intent = turns.take('a','"Test User" onun fazla mesai ne dir ?')!;
+  assert.equal(intent.name,'test user'); assert.equal(intent.year,undefined);
+  assert.equal(parse('2026 Test User fazla mesai departman bazında'),undefined);
+});

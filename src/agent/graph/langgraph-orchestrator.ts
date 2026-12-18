@@ -362,9 +362,11 @@ export function createLangGraphOrchestrator(deps: {
       const previous = pendingIntent && effectivePlan.pendingDisposition === 'resume' ? pendingIntent : null;
       // Persist user-supplied text, not model-generated tool arguments or privacy references.
       const intent = previous ? `${previous.intent}\n${state.message}` : state.message;
-      if (intent.length > 6000 || (previous?.attempts ?? 0) >= 2)
-        throw new Error('INTENT_CLARIFICATION_LIMIT');
-      nextPending = { kind: 'intent', toolId: 'intent_clarification', args: {},
+      if (intent.length > 6000 || (previous?.attempts ?? 0) >= 2) {
+        // End the bounded clarification chain without failing the SSE request.
+        // The existing localized clarification reply is returned; no stale intent is persisted.
+        nextPending = null;
+      } else nextPending = { kind: 'intent', toolId: 'intent_clarification', args: {},
         missingFields: finalPlan.missingFields, intent, attempts: (previous?.attempts ?? 0) + 1 };
     } else if (finalPlan.operation === 'clarify' && !nextPending) {
       throw new Error('INTENT_CLARIFICATION_FIELDS_REQUIRED');

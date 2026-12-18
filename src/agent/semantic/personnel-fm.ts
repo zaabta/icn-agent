@@ -44,26 +44,33 @@ export class PersonnelTurns {
       return { ...prior, top: Number(followup[1]), withTies: false };
     const years = s.match(/\b20\d\d\b/g) ?? [];
     const normalized = s.replace(/\b(20\d\d)['’](?:da|de|ta|te|nin|in)\b/g,'$1');
-    const dates = normalized.split(' ').filter(w=>months.includes(w));
+    // Correct month spelling only in a short, pending period reply.
+    const periodReply = prior && /^(?:peki )?[a-z]+(?: 20\d\d)?(?: ayinda| ayi)?$/.test(normalized);
+    const dateText = periodReply ? normalized.replace(/\b([a-z]+)\b/g, w => {
+      if (months.includes(w) || w.length < 5) return w;
+      const matches = months.filter(m => m.length === w.length && [...m].filter((c,i)=>c!==w[i]).length === 1);
+      return matches.length === 1 ? matches[0]! : w;
+    }) : normalized;
+    const dates = dateText.split(' ').filter(w=>months.includes(w));
     const period = { year: years.length ? Number(years[0]) : undefined,
       month: dates.length ? months.indexOf(dates[0]!)+1 : undefined };
-    const rest = normalized.split(' ').filter(w=>!months.includes(w) && !/^20\d\d$/.test(w)).join(' ')
+    const rest = dateText.split(' ').filter(w=>!months.includes(w) && !/^20\d\d$/.test(w)).join(' ')
       .replace(/\b(?:adi ve soyadi|ad ve soyad|isimleriyle|isimleri)\b/g,' ')
       .replace(/\b(yilinda|yili|icin|ayinda|ayi|ayini bilmiyorum|tum yil)\b/g,' ').replace(/\s+/g,' ').trim();
     const invalid = years.length>1 || dates.length>1 || /\d/.test(rest.replace(/\b\d{1,6} (kisi|personel|kisiyi|personeli)\b/,''));
-    if (prior && !rest && (period.year || period.month)) return { ...prior,
-      year:period.year ?? prior.year, month:period.month ?? prior.month, invalid };
+    if (prior && (!rest || rest === 'peki') && (period.year || period.month)) return { ...prior,
+      year:period.year ?? prior.year, month:period.month ?? (period.year && prior.year ? undefined : prior.month), invalid };
     const fm = /\b(?:fazl[ae] m[ae]sai\w*|fm\w*)\b/;
     if (!fm.test(rest) && !/^en (?:fazla|cok|az) mesai yapan/.test(rest)) return;
     const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,6}) (?:kisi|personel|kisiyi|personeli))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
     if (rank) return { ...period, top:Number(rank[2] ?? 1), withTies: rank[2] === undefined, direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
-    const prefix = rest.split(fm)[0]!.trim().replace(/\s+toplam$/,'').replace(/['’](?:in|un|nin|nun)$/,'').trim();
+    const prefix = rest.split(fm)[0]!.trim().replace(/\s+toplam$/,'').replace(/['’](?:in|un|nin|nun)$/,'').replace(/\s+onun$/,'').replace(/^["“]([^"“”]+)["”]$/,'$1').trim();
     if (!/^[\p{L}'-]+(?: [\p{L}'-]+){1,4}$/u.test(prefix) ||
         /\b(toplam|personel|personeller|yonetimi|daily|reports|departman|gore|aktif|en|saat|limit|proje|bazli|rapor|unvan|tum)\b/.test(prefix)) return;
     const tail = rest.split(fm)[1]?.trim() ?? '';
-    if (!/^(?:var mi|(?:toplam )?kac saat(?:tir)?|nedir|ne kadar|ne kader|toplam(?:i)?|goster|yapti mi|yapmis mi|)$/.test(tail))
-      return { invalid:true };
-    return { ...period, name:prefix, invalid };
+    if (!/^(?:var mi|(?:toplam )?kac(?: saat(?:tir)?)?|ne dir|nedir|ne kadar|ne kader|toplam(?:i)?|goster|yapti mi|yapmis mi|)$/.test(tail))
+      return undefined;
+    return { ...period, year: period.year ?? (prior?.name === prefix ? prior.year : undefined), month: period.month ?? (period.year ? undefined : prior?.name === prefix ? prior.month : undefined), name:prefix, invalid };
   }
 }
 
@@ -117,7 +124,7 @@ export async function personnelFM(db: Read, intent: Intent): Promise<Result> {
     GROUP BY month ORDER BY month`;
   if (!rows.length) return empty(label+' için kayıt bulunamadı. Bu, sıfır saat anlamına gelmez.');
   if (rows.some(r=>r.hours==null || r.total==null)) return empty('Eksik saat verisi nedeniyle toplam doğrulanamadı.');
-  return { outcome:'success', answer:clean(person.name)+' — '+label+' • Personel Yönetimi\n\n'+
+  return { outcome:'success', next: { ...intent, name: fold(person.name), confirm: undefined }, answer:clean(person.name)+' — '+label+' • Personel Yönetimi\n\n'+
     'Kayıtlı toplam fazla mesai: '+rows[0]!.total+' saat.'+
     (month ? '' : '\n\nKayıt bulunan aylar: '+rows.map(r=>r.month+'. ay: '+r.hours+' saat').join(', ')) };
 }
