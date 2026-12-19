@@ -8,6 +8,9 @@ export const semanticQueryPlanSchema = z.object({
   measure: z.object({ operation: z.enum(['count', 'sum', 'avg', 'min', 'max']), column: field.nullable() }).strict(),
   filters: z.array(z.object({ column: field, operator: z.enum(['=', '<>', '<', '>', '<=', '>=']), value: z.string().max(250) }).strict()).max(16),
   top: z.number().int().min(1).max(100).nullable(),
+  direction: z.enum(['asc', 'desc']).optional(),
+  partitionBy: z.array(field).max(7).optional(),
+  withTies: z.boolean().optional(),
 }).strict();
 export type SemanticQueryPlan = z.infer<typeof semanticQueryPlanSchema>;
 
@@ -46,6 +49,11 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
     return { sql: `${aliases.get(rel)}.${ident(col)}`, type: entry.type, rel };
   };
   const dimensions = plan.dimensions.map(resolve);
+  const partitions = plan.partitionBy ?? [];
+  partitions.forEach(resolve);
+  if (new Set(partitions).size !== partitions.length || partitions.some(key => !plan.dimensions.includes(key))) return fail();
+  if ((partitions.length || plan.withTies || plan.direction !== undefined) && plan.top === null) return fail();
+  if (partitions.length && partitions.length >= dimensions.length) return fail();
   const measure = plan.measure;
   const m = measure.column === null ? null : resolve(measure.column);
   const parameters: string[] = [];
@@ -67,7 +75,19 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
   if (!Number.isInteger(limit) || limit < 1 || limit > maxRows) return fail();
   if (plan.top !== null && !dimensions.length) throw new UnsupportedSemanticPlanError();
   const ordering = labels.map(label => `${ident(label)} ASC`);
-  if (plan.top !== null) ordering.unshift(`${measureAlias} DESC NULLS LAST`);
+  const direction = plan.direction === 'asc' ? 'ASC' : 'DESC';
+  if (plan.top !== null) ordering.unshift(`${measureAlias} ${direction} NULLS LAST`);
+  if (plan.top !== null && (partitions.length || plan.withTies)) {
+    const partitionLabels = partitions.map(key => ident(labels[plan.dimensions.indexOf(key)]!));
+    const output = [...labels.map(ident), measureAlias];
+    const outputProjections = output.map(column => `${column} AS ${column}`);
+    const partition = partitionLabels.length ? `PARTITION BY ${partitionLabels.join(', ')} ` : '';
+    const rankOrder = [`${measureAlias} ${direction} NULLS LAST`, ...(!plan.withTies ? labels.map(label => `${ident(label)} ASC`) : [])];
+    const rankFunction = plan.withTies ? 'RANK' : 'ROW_NUMBER';
+    parameters.push(String(plan.top));
+    const sql = `WITH grouped_values AS (SELECT ${projections.join(', ')} FROM ${relation(plan.source)} AS s0 ${joins.join(' ')}${predicates.length ? ` WHERE ${predicates.join(' AND ')}` : ''} GROUP BY ${dimensions.map(d => d.sql).join(', ')}), ranked_values AS (SELECT ${outputProjections.join(', ')}, ${rankFunction}() OVER (${partition}ORDER BY ${rankOrder.join(', ')}) AS semantic_rank FROM grouped_values WHERE ${measureAlias} IS NOT NULL) SELECT ${outputProjections.join(', ')}, semantic_rank AS semantic_rank FROM ranked_values WHERE semantic_rank <= $${parameters.length}::integer ORDER BY ${[...partitionLabels.map(label => `${label} ASC`), 'semantic_rank ASC', ...labels.filter(label => !partitions.includes(plan.dimensions[labels.indexOf(label)]!)).map(label => `${ident(label)} ASC`)].join(', ')} LIMIT ${maxRows}`;
+    return { sql, parameters };
+  }
   const sql = `SELECT ${projections.join(', ')} FROM ${relation(plan.source)} AS s0 ${joins.join(' ')}${predicates.length ? ` WHERE ${predicates.join(' AND ')}` : ''}${dimensions.length ? ` GROUP BY ${dimensions.map(d => d.sql).join(', ')} ORDER BY ${ordering.join(', ')}` : ''} LIMIT ${limit}`;
   return { sql, parameters };
 }

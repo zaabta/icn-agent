@@ -1,0 +1,27 @@
+// Local identity lookup only; callers must enforce tenant and user authorization.
+// Never pass the returned identity or candidate list to an external model.
+type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T> };
+type Person = { id: string; name: string };
+export type IdentityMatch = { status: 'exact'; person: Person } | { status: 'suggestion'; person: Person } | { status: 'missing' } | { status: 'ambiguous' } | { status: 'limit' };
+export const fold = (s: string) => s.toLowerCase().replace(/ı/g, 'i').normalize('NFD')
+  .replace(/\p{M}/gu, '').replace(/\s+/g, ' ').trim();
+function near(a: string, b: string) {
+  if (a.length > b.length) return near(b, a);
+  if (b.length - a.length > 1 || a.length < 6) return false;
+  let i = 0;
+  while (i < a.length && a[i] === b[i]) i++;
+  return a.slice(i + Number(a.length === b.length)) === b.slice(i + 1);
+}
+
+export async function resolveLocalPersonnelIdentity(db: Read, name: string): Promise<IdentityMatch> {
+  const people = await db.$queryRaw<Person[]>`
+    SELECT id, first_name || ' ' || last_name AS name FROM public.personnel
+    WHERE first_name IS NOT NULL AND last_name IS NOT NULL
+      LIMIT 20001`;
+  if (people.length > 20000) return { status: 'limit' };
+  const exact = people.filter(p => fold(p.name) === fold(name));
+  const candidates = exact.length ? exact : people.filter(p => near(fold(name), fold(p.name)));
+  if (!candidates.length) return { status: 'missing' };
+  if (candidates.length !== 1) return { status: 'ambiguous' };
+  return { status: exact.length ? 'exact' : 'suggestion', person: candidates[0]! };
+}

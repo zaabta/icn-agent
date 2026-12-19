@@ -28,7 +28,7 @@ export async function assertRestrictedAtomicSqlDatabaseRole(connectionString: st
     `);
     const current = role.rows[0];
     if (!current || current.database !== expectedDatabase || current.rolsuper || current.rolcreatedb || current.rolcreaterole ||
-        current.rolreplication || current.rolbypassrls || current.rolinherit || current.has_role_memberships || current.broad_read || current.broad_write)
+      current.rolreplication || current.rolbypassrls || current.rolinherit || current.has_role_memberships || current.broad_read || current.broad_write)
       throw new Error('ATOMIC_SQL_DATABASE_ROLE_TOO_PRIVILEGED');
     const access = await pool.query(`
       SELECT n.nspname || '.' || c.relname AS relation,
@@ -115,8 +115,19 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
         if (!rows.some((row) => row.relation === relation)) throw new Error('SEMANTIC_DATABASE_SCHEMA_MISSING');
         for (const [column, expected] of Object.entries(metadata.columns)) {
           const actual = rows.find((row) => row.relation === relation && row.column_name === column)?.data_type;
-          if (!seen.has(`${relation}.${column}`) || !actual || !compatibleType(expected.type, actual))
+          if (
+            !seen.has(`${relation}.${column}`) ||
+            !actual ||
+            !compatibleType(expected.type, actual)
+          ) {
+            this.logger.error(
+              `Schema mismatch: ${relation}.${column} | ` +
+              `Expected: ${expected.type} | ` +
+              `Actual: ${actual ?? 'MISSING_OR_NOT_VISIBLE'}`
+            );
+
             throw new Error('SEMANTIC_DATABASE_SCHEMA_MISMATCH');
+          }
         }
       }
       // Live schema discovery never grants access beyond the approved policy.
@@ -223,15 +234,19 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
         typeof value === 'bigint' ? String(value)
           : value && typeof value === 'object' && typeof (value as { toFixed?: unknown }).toFixed === 'function'
             ? (value as { toFixed: () => string }).toFixed()
-          : value instanceof Date ? value.toISOString() : value,
+            : value instanceof Date ? value.toISOString() : value,
       ])));
       if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
-      return { columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
+      return {
+        columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
         limitReached: normalizedRows.length >= validated.limit, hasOrdering: validated.hasOrdering,
         orderedTopNEligible: validated.hasOrdering, resultStructure: validated.resultStructure,
         semanticContract: validated.semanticContract,
-        provenance: completedSqlProvenance({ sql: validated.sql, parameters: validated.parameters,
-          limit: validated.limit, shape: validated.executionShape, rowCount: normalizedRows.length, snapshot }) };
+        provenance: completedSqlProvenance({
+          sql: validated.sql, parameters: validated.parameters,
+          limit: validated.limit, shape: validated.executionShape, rowCount: normalizedRows.length, snapshot
+        })
+      };
     } catch (error) {
       if (error instanceof Error && /^SQL_[A-Z0-9_]+$/.test(error.message)) throw error;
       const metadataCode = (error as { meta?: { code?: unknown } })?.meta?.code;
