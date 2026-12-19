@@ -62,7 +62,7 @@ export class PersonnelTurns {
       year:period.year ?? prior.year, month:period.month ?? (period.year && prior.year ? undefined : prior.month), invalid };
     const fm = /\b(?:fazl[ae] m[ae]sai\w*|fm\w*)\b/;
     if (!fm.test(rest) && !/^en (?:fazla|cok|az) mesai yapan/.test(rest)) return;
-    const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (\d{1,6}) (?:kisi|personel|kisiyi|personeli))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
+    const rank = rest.match(/^en (fazla|cok|az) (?:fazla )?(?:mesai|fm) yapan(?: (?:(\d{1,6}) )?(?:kisi|personel|kisiyi|personeli))?(?: kimdir| kim| kimler| kimlerdir| goster)?$/);
     if (rank) return { ...period, top:Number(rank[2] ?? 1), withTies: rank[2] === undefined, direction:rank[1] === 'az' ? 'asc' : 'desc', invalid };
     const prefix = rest.split(fm)[0]!.trim().replace(/\s+toplam$/,'').replace(/['’](?:in|un|nin|nun)$/,'').replace(/\s+onun$/,'').replace(/^["“]([^"“”]+)["”]$/,'$1').trim();
     if (!/^[\p{L}'-]+(?: [\p{L}'-]+){1,4}$/u.test(prefix) ||

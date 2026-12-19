@@ -89,6 +89,24 @@ test('reported ranking variants use local identity path', async()=>{
     assert.deepEqual(db.calls[0]!.values.slice(-4),[direction==='asc',direction==='desc',top!==1,top]);
   }
 });
+test('ranking accepts implicit personnel noun and preserves explicit limits and lowest-positive semantics', async()=>{
+  for (const [query, top, direction, month, withTies] of [
+    ['Kasım 2026 en fazla mesai yapan personel kim?', 1, 'desc', 11, true],
+    ['2026 yılında en fazla mesai yapan personel kimdir?', 1, 'desc', undefined, true],
+    ['Kasım 2026 en fazla mesai yapan 5 personeli göster', 5, 'desc', 11, false],
+    ['Kasım 2026 en az mesai yapan personel kim?', 1, 'asc', 11, true],
+  ] as const) {
+    const intent = parse(query);
+    assert.equal(intent.top, top);
+    assert.equal(intent.direction, direction);
+    assert.equal(intent.month, month);
+    assert.equal(intent.withTies, withTies);
+    const db = fixture([{ name: 'Test User', hours: '12.5' }]);
+    assert.equal((await personnelFM(db, intent)).outcome, 'success');
+    assert.match(db.calls[0]!.sql, /HAVING SUM\(total_fm_hours\)>0/);
+    assert.deepEqual(db.calls[0]!.values.slice(-4), [direction === 'asc', direction === 'desc', !withTies, top]);
+  }
+});
 test('month between possessive name and measure preserves name',()=>{
   const intent = parse("- Okan Serbest'in Ekim 2026 fazla mesaisi kaç saat?");
   assert.equal(intent.name,'okan serbest'); assert.equal(intent.month,10);
