@@ -11,6 +11,10 @@ export type SqlRelationship =
   | { columns: string; cardinality: 'many-to-one'; many: string; one: string; castToTextOrigin?: string };
 export type SqlSchema = Record<string, SqlRelation>;
 export type SqlParameter = string | null;
+export type SqlIdentityAuthorization = Readonly<{
+  column: string; outputAlias: string; include: boolean; ids: readonly string[];
+  requestId: string; tenantId: string; userId: string; source: string;
+}>;
 export type TextEqualityBinding = { relation: string; column: string; parameterIndex: number };
 export type ValidatedSql = {
   textEqualityBindings: TextEqualityBinding[];
@@ -40,7 +44,7 @@ export type SqlStructureSummary = {
 };
 
 type Node = Record<string, any>;
-type Source = { scalarAggregate?: boolean; columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; uniqueKeys?: string[][]; periodKeys?: Map<string, string>; directColumns?: Map<string, string> };
+type Source = { scalarAggregate?: boolean; columns: Map<string, Set<string>>; types?: Map<string, { type: string; format?: string }>; classifications?: Map<string, 'INTERNAL' | 'AGGREGATE'>; relations?: Set<string>; uniqueColumns?: Set<string>; uniqueKeys?: string[][]; periodKeys?: Map<string, string>; directColumns?: Map<string, string>; authorizedIdentityRankColumns?: Set<string> };
 type Scope = { outputOrigins?: Map<string, Set<string>>; aliases: Map<string, Source>; ctes: Map<string, Source>; usingColumns: Set<string> };
 
 const MAX_SQL_LENGTH = 24_000;
@@ -118,6 +122,7 @@ export async function validateAtomicSql(
   parameters: SqlParameter[],
   schema: SqlSchema,
   relationships: readonly SqlRelationship[] = getApprovedSqlRelationships(),
+  identity?: SqlIdentityAuthorization,
 ): Promise<ValidatedSql> {
   if (typeof sql !== 'string' || !sql.trim() || sql.length > MAX_SQL_LENGTH) fail('SQL_LENGTH_INVALID');
   if (!Array.isArray(parameters) || parameters.length > MAX_PARAMETERS || parameters.some((item) => item !== null && typeof item !== 'string')) fail('SQL_PARAMETERS_INVALID');
@@ -158,7 +163,7 @@ export async function validateAtomicSql(
       }
       if (kind === 'FuncCall') {
         validateFunction(node);
-        if (node.over && expressionHasProtectedOrigin(node.over, scope)) fail('SQL_PERSONAL_GROUPING_NOT_ALLOWED');
+        if (node.over && expressionHasProtectedOrigin(node.over, scope) && !isAuthorizedIdentityWindow(node, scope)) fail('SQL_PERSONAL_GROUPING_NOT_ALLOWED');
         return unionOrigins(Object.entries(node).map(([key, item]) => visitExpression(item, scope, outputAliases, depth + 1, `${fieldPath}.${key}`)));
       }
       if (kind === 'A_Expr') {
@@ -218,6 +223,7 @@ export async function validateAtomicSql(
         const mappedDirect = new Map<string, string>();
         const mappedPeriods = new Map<string, string>();
         const mappedClassifications = new Map<string, 'INTERNAL' | 'AGGREGATE'>();
+        const mappedIdentityRanks = new Set<string>();
         (cteNames.length ? cteNames as string[] : aliases).forEach((name, index) => {
           mapped.set(name, source.columns.get(aliases[index]!) ?? new Set());
           if (source.uniqueColumns?.has(aliases[index]!)) mappedUnique.add(name);
@@ -228,8 +234,9 @@ export async function validateAtomicSql(
           const type = source.types?.get(aliases[index]!);
           if (type) mappedTypes.set(name, type);
           mappedClassifications.set(name, source.classifications?.get(aliases[index]!) ?? 'INTERNAL');
+          if (source.authorizedIdentityRankColumns?.has(aliases[index]!)) mappedIdentityRanks.add(name);
         });
-        ctes.set(cte.ctename, { scalarAggregate: source.scalarAggregate, columns: mapped, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect, periodKeys: mappedPeriods, uniqueKeys: source.uniqueKeys?.map(key => key.map(column => (cteNames.length ? cteNames as string[] : aliases)[aliases.indexOf(column)]!)) });
+        ctes.set(cte.ctename, { scalarAggregate: source.scalarAggregate, columns: mapped, types: mappedTypes, classifications: mappedClassifications, relations: source.relations, uniqueColumns: mappedUnique, directColumns: mappedDirect, periodKeys: mappedPeriods, uniqueKeys: source.uniqueKeys?.map(key => key.map(column => (cteNames.length ? cteNames as string[] : aliases)[aliases.indexOf(column)]!)), authorizedIdentityRankColumns: mappedIdentityRanks });
       }
     }
 
@@ -250,13 +257,15 @@ export async function validateAtomicSql(
       if (item?.[0] !== 'ResTarget' || !item[1].name) fail('SQL_OUTPUT_ALIAS_REQUIRED', `targetList[${index}]`, item?.[0] ?? 'ResTarget');
       visitExpression(item[1].val, scope, new Set(), depth + 1, `targetList.${safePath(item[1].name)}`);
       const origins = expressionOrigins(item[1].val, scope);
-      if (finalOutput && [...origins].some(isProtectedOrigin) && !isAuthorizedIdentityAggregate(item[1].val, origins, scope))
+      if (finalOutput && [...origins].some(isProtectedOrigin) && !isAuthorizedIdentityAggregate(item[1].val, origins, scope) &&
+          !isAuthorizedIdentityProjection(item[1].val, item[1].name, origins, scope) &&
+          !isAuthorizedIdentityRankProjection(item[1].val, item[1].name, origins, scope))
         fail('SQL_PROTECTED_COLUMN_PROJECTION', safePath(item[1].name), 'ResTarget');
     }
     scope.outputOrigins = new Map(names.map((name, index) => [name, expressionOrigins(targetList[index]!.ResTarget.val, scope)]));
     if (select.whereClause !== undefined) {
       visitExpression(select.whereClause, scope, new Set(), depth + 1);
-      if (hasForbiddenProtectedFilter(select.whereClause, scope)) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED', 'whereClause', 'WhereClause');
+      if (hasForbiddenProtectedFilter(select.whereClause, scope, identity)) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED', 'whereClause', 'WhereClause');
       collectTextEqualities(select.whereClause, scope);
     }
     if (select.havingClause !== undefined) {
@@ -265,7 +274,9 @@ export async function validateAtomicSql(
     }
     if (select.groupClause !== undefined) {
       visitExpression(select.groupClause, scope, aliases, depth + 1);
-      if (finalOutput && expressionHasProtectedOrigin(select.groupClause, scope, aliases)) fail('SQL_PERSONAL_GROUPING_NOT_ALLOWED', 'groupClause', 'GroupClause');
+      if (finalOutput && expressionHasProtectedOrigin(select.groupClause, scope, aliases) &&
+          !(identity?.include && (select.groupClause as unknown[]).every(item => directIdentityOrigin(item, scope, identity.column))))
+        fail('SQL_PERSONAL_GROUPING_NOT_ALLOWED', 'groupClause', 'GroupClause');
     }
     for (const key of ['distinctClause', 'windowClause']) if (select[key] !== undefined) {
       if (key === 'windowClause') fail('SQL_WINDOW_FORM_NOT_ALLOWED');
@@ -274,7 +285,8 @@ export async function validateAtomicSql(
     }
     if (select.sortClause !== undefined) {
       visitExpression(select.sortClause, scope, aliases, depth + 1);
-      if (finalOutput && expressionHasProtectedOrigin(select.sortClause, scope, aliases)) fail('SQL_PERSONAL_SORT_NOT_ALLOWED', 'sortClause', 'SortClause');
+      if (finalOutput && expressionHasProtectedOrigin(select.sortClause, scope, aliases) && !isAuthorizedIdentityRankSort(select.sortClause, scope))
+        fail('SQL_PERSONAL_SORT_NOT_ALLOWED', 'sortClause', 'SortClause');
     }
     if (select.limitCount !== undefined) {
       const limit = validateLimit(select.limitCount, parameters, usedParams, MAX_ROWS, 'limitCount');
@@ -283,11 +295,13 @@ export async function validateAtomicSql(
     else if (requireLimit) fail('SQL_RESULT_LIMIT_REQUIRED');
     if (select.limitOffset !== undefined) validateLimit(select.limitOffset, parameters, usedParams, 1_000, 'limitOffset', true);
     const directColumns = new Map<string, string>();
+    const authorizedIdentityRankColumns = new Set<string>();
     const uniqueColumns = new Set<string>();
     const periodKeys = new Map<string, string>();
     const uniqueKeys: string[][] = [];
     for (const [index, name] of names.entries()) {
       const expression = targetList[index]!.ResTarget.val;
+      if (names[index] === 'semantic_rank' && isAuthorizedIdentityRankingWindow(expression, scope)) authorizedIdentityRankColumns.add(names[index]!);
       const period = periodKey(expression, scope);
       if (period) periodKeys.set(name, period);
       const ref = directReference(expression, scope);
@@ -327,7 +341,7 @@ export async function validateAtomicSql(
           return call?.[0] === 'FuncCall' && !call[1].over &&
             ['sum', 'count', 'avg', 'min', 'max'].includes((call[1].funcname ?? []).map(str).join('.'));
         }),
-      directColumns, uniqueColumns, uniqueKeys, periodKeys,
+      directColumns, uniqueColumns, uniqueKeys, periodKeys, authorizedIdentityRankColumns,
       columns: new Map(names.map((name, index) => {
         const value = targetList[index]!.ResTarget.val;
         const origins = expressionOrigins(value, scope);
@@ -482,14 +496,83 @@ export async function validateAtomicSql(
     return schema[origin.slice(0, dot)]?.columns[origin.slice(dot + 1)]?.classification === 'PERSONAL' ||
       schema[origin.slice(0, dot)]?.columns[origin.slice(dot + 1)]?.selectable === false;
   }
+  function directIdentityOrigin(value: unknown, scope: Scope, column: string) {
+    const ref = directReference(value, scope);
+    return ref?.source.directColumns?.get(ref.column) === column;
+  }
+  function isAuthorizedIdentityProjection(value: unknown, alias: string, origins: Set<string>, scope: Scope) {
+    return Boolean(identity?.include && alias === identity.outputAlias && origins.size === 1 &&
+      [...origins][0] === identity.column && directIdentityOrigin(value, scope, identity.column));
+  }
+  function isAuthorizedIdentityRankProjection(value: unknown, alias: string, origins: Set<string>, scope: Scope) {
+    return Boolean(alias === 'semantic_rank' && origins.size > 0 && isAuthorizedIdentityRankReference(value, scope));
+  }
+  function isAuthorizedIdentityRankReference(value: unknown, scope: Scope) {
+    const ref = directReference(value, scope);
+    const protectedOrigins = ref ? [...(ref.source.columns.get(ref.column) ?? [])].filter(isProtectedOrigin) : [];
+    return Boolean(identity?.include && ref?.column === 'semantic_rank' && ref.source.authorizedIdentityRankColumns?.has(ref.column) &&
+      protectedOrigins.length === 1 && protectedOrigins[0] === identity.column);
+  }
+  function isAuthorizedIdentityRankSort(value: unknown, scope: Scope) {
+    return Array.isArray(value) && value.every((item: unknown) => {
+      const sort = oneNode(item)?.[1];
+      return sort && (!expressionHasProtectedOrigin(sort.node, scope) || isAuthorizedIdentityRankReference(sort.node, scope));
+    });
+  }
+  function isAuthorizedIdentityWindow(value: unknown, scope: Scope) {
+    return isAuthorizedIdentityRankingWindow(value, scope);
+  }
+  function isAuthorizedIdentityRankingWindow(value: unknown, scope: Scope) {
+    const call = oneNode(value) ?? (record(value) && 'funcname' in value ? ['FuncCall', value] as const : undefined);
+    if (!identity?.include || call?.[0] !== 'FuncCall' || functionName(call[1]) !== 'row_number') return false;
+    const definition = call[1].over;
+    if (!record(definition) || expressionHasProtectedOrigin(definition.partitionClause, scope) ||
+        !Array.isArray(definition.orderClause) || definition.orderClause.length < 2) return false;
+    const order = definition.orderClause.map((entry: unknown) => oneNode(entry)?.[1]?.node);
+    const measure = directReference(order[0], scope);
+    if (measure?.column !== 'measure_value' || measure.source.classifications?.get(measure.column) !== 'AGGREGATE') return false;
+    const finalOrder = order.at(-1);
+    const identityRef = directReference(finalOrder, scope);
+    return Boolean(identityRef && identityRef.source.columns.get(identityRef.column)?.has(identity.column) &&
+      identityRef.source.directColumns?.get(identityRef.column) === identity.column &&
+      !order.slice(0, -1).some((expression: unknown) => expressionHasProtectedOrigin(expression, scope)) &&
+      expressionOrigins(finalOrder, scope).size === 1);
+  }
   function expressionHasProtectedOrigin(value: unknown, scope: Scope, outputAliases = new Set<string>()) {
     return [...expressionOrigins(value, scope, outputAliases)].some(isProtectedOrigin);
   }
-  function hasForbiddenProtectedFilter(value: unknown, scope: Scope): boolean {
+  function hasForbiddenProtectedFilter(value: unknown, scope: Scope, authorized?: SqlIdentityAuthorization): boolean {
     if (!expressionHasProtectedOrigin(value, scope)) return false;
     const node = oneNode(value);
     if (node?.[0] === 'BoolExpr' && node[1].boolop === 'AND_EXPR' && Array.isArray(node[1].args))
-      return node[1].args.some((arg: unknown) => hasForbiddenProtectedFilter(arg, scope));
+      return node[1].args.some((arg: unknown) => hasForbiddenProtectedFilter(arg, scope, authorized));
+    if (node?.[0] === 'A_Expr' && operatorName(node[1]) === '=' && authorized) {
+      const parameter = (part: unknown): number | undefined => {
+        const current = oneNode(part);
+        if (current?.[0] === 'ParamRef') return Number(current[1].number);
+        if (current?.[0] === 'TypeCast') return parameter(current[1].arg);
+        return undefined;
+      };
+      const leftRef = directReference(node[1].lexpr, scope);
+      const rightRef = directReference(node[1].rexpr, scope);
+      const leftParam = parameter(node[1].lexpr);
+      const rightParam = parameter(node[1].rexpr);
+      const ref = leftRef && rightParam ? leftRef : rightRef && leftParam ? rightRef : undefined;
+      const index = leftRef && rightParam ? rightParam : rightRef && leftParam ? leftParam : undefined;
+      const origin = ref?.source.directColumns?.get(ref.column);
+      const id = index ? parameters[index - 1] : undefined;
+      if (origin === authorized.column && typeof id === 'string' && authorized.ids.includes(id)) return false;
+    }
+    if (node?.[0] === 'A_Expr' && operatorName(node[1]) === '<=' && authorized?.include) {
+      const rank = directReference(node[1].lexpr, scope);
+      const parameter = (value: unknown): boolean => {
+        const part = oneNode(value);
+        return part?.[0] === 'ParamRef' || part?.[0] === 'TypeCast' && parameter(part[1].arg);
+      };
+      const protectedOrigins = rank ? [...(rank.source.columns.get(rank.column) ?? [])].filter(isProtectedOrigin) : [];
+      if (rank?.column === 'semantic_rank' && rank.source.authorizedIdentityRankColumns?.has(rank.column) &&
+        protectedOrigins.length === 1 && protectedOrigins[0] === authorized.column && parameter(node[1].rexpr)) return false;
+    }
     if (node?.[0] === 'NullTest' && node[1].nulltesttype === 'IS_NOT_NULL' && !node[1].argisrow) {
       const ref = directReference(node[1].arg, scope);
       const origin = ref?.source.directColumns?.get(ref.column);

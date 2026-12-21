@@ -26,6 +26,48 @@ type Schema = {
 };
 type ModelRunnable<T> = { invoke(input: unknown, options?: unknown): Promise<T> };
 
+function personMentions(value: string) {
+  let normalized = '';
+  const sourceOffsets: Array<{ start: number; end: number }> = [];
+  let offset = 0;
+  let wordStart = true;
+  for (const character of value) {
+    const end = offset + character.length;
+    const folded = wordStart ? character.toLocaleUpperCase('tr') : character.toLocaleLowerCase('tr');
+    normalized += folded;
+    for (let index = 0; index < folded.length; index++) sourceOffsets.push({ start: offset, end });
+    wordStart = !/[\p{L}\p{M}]/u.test(character);
+    offset = end;
+  }
+  const findings = [
+    ...scan(value, { preset: 'llm', enable: ['high_entropy'], includeValues: true }).map(item => ({ item, normalized: false })),
+    ...scan(normalized, { preset: 'llm', enable: ['high_entropy'], includeValues: true }).map(item => ({ item, normalized: true })),
+  ].filter(({ item }) => item.detector === 'private_person' && typeof item.start === 'number' && typeof item.end === 'number' &&
+    Number.isInteger(item.start) && Number.isInteger(item.end) && item.end > item.start);
+  const mentions = findings.map(({ item, normalized: wasNormalized }) => {
+    const findingStart = typeof item.start === 'number' ? item.start : 0;
+    const findingEnd = typeof item.end === 'number' ? item.end : findingStart;
+    let normalizedStart = findingStart;
+    if (wasNormalized && item.value?.trim().split(/\s+/u).length === 1) {
+      for (let count = 0; count < 2; count++) {
+        const previous = normalized.slice(0, normalizedStart).match(/([\p{L}\p{M}]+)[ \t]+$/u);
+        if (!previous || previous.index === undefined) break;
+        const candidate = normalized.slice(previous.index, findingEnd);
+        const recognized = scan(candidate, { preset: 'llm', enable: ['high_entropy'], includeValues: true })
+          .some(match => match.detector === 'private_person' && match.start === 0 && match.end === candidate.length);
+        if (!recognized) break;
+        normalizedStart = previous.index;
+      }
+    }
+    const offsets = wasNormalized && normalizedStart >= 0 && findingEnd > normalizedStart
+      ? sourceOffsets.slice(normalizedStart, findingEnd) : [];
+    const start = offsets.length ? offsets[0]!.start : Math.max(0, Math.min(value.length, findingStart));
+    const end = offsets.length ? offsets.at(-1)!.end : Math.max(start, Math.min(value.length, findingEnd));
+    return value.slice(start, end);
+  }).filter(Boolean);
+  return [...new Set(mentions)];
+}
+
 export function createPrivacyGateway(
   policyConfig: PrivacyPolicyConfig = EMPTY_PRIVACY_POLICY_CONFIG,
   tenantId?: string,
@@ -338,6 +380,29 @@ export function createPrivacyGateway(
           classification(context.classification ?? context.documentClassification) !==
             PRIVACY_CLASSIFICATION.UNKNOWN,
       }),
+    protectIdentity(value: string): string {
+      if (!value) return value;
+      const trustCategory = trust();
+      const decision = resolvePrivacyDecision(PRIVACY_CLASSIFICATION.PERSONAL,
+        { source: 'registered-tool', fieldPath: 'rows.identity', providerTrust: trustCategory, tenantId },
+        policyConfig.rules, value);
+      if (decision.action === PRIVACY_ACTION.BLOCK) blockRequest();
+      if (decision.action === PRIVACY_ACTION.REDACT || policyConfig.maskingEnabled === false) {
+        metrics.redactedValueCount++;
+        return '[REDACTED]';
+      }
+      const vault = createVault({ preset: 'llm', enable: ['high_entropy'], allow: allowlist(), terms: [...terms, value] });
+      return normalizeReferences(safelyRedact(value, vault), addVault('evidence', vault)) as string;
+    },
+    protectIdentityText(value: string): string {
+      let result = value;
+      for (const mention of personMentions(value).sort((a, b) => value.lastIndexOf(b) - value.lastIndexOf(a))) {
+        const reference = this.protectIdentity(mention);
+        if (reference === mention) throw new Error('PRIVACY_IDENTITY_PROTECTION_FAILED');
+        result = result.replaceAll(mention, reference);
+      }
+      return result;
+    },
     // Local computation is independent of reversible masking and tenant presence.
     // Existing evidence authorization and effective privacy restrictions still apply.
     authorizeLocalDerivation(
@@ -600,7 +665,8 @@ export function createPrivacyGateway(
       });
       const prepare = (value: unknown): unknown => {
         if (typeof value === 'string') {
-          const metadataProtected = preserveTrustedMetadata(value);
+          const identityProtected = this.protectIdentityText(value);
+          const metadataProtected = preserveTrustedMetadata(identityProtected);
           const textDecision = resolvePrivacyDecision(
             PRIVACY_CLASSIFICATION.INTERNAL,
             {

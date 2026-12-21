@@ -8,7 +8,8 @@ test('planner retries an intent resume that omits the complete resolved request'
   const routerModel = {
     withStructuredOutput: () => ({ invoke: async () => ({ parsed: ++calls === 1
       ? { operation: 'retrieve', pendingDisposition: 'resume' }
-      : { operation: 'retrieve', pendingDisposition: 'resume', resolvedRequest: 'Find the highest overtime department in November 2026.' } }) }),
+      : { operation: 'retrieve', pendingDisposition: 'resume', resolvedRequest: 'Find the highest overtime department in November 2026.',
+          scopeResolution: { relation: 'new', constraints: [], removedDimensions: [] } } }) }),
   } as any;
   const plan = createPlannerNode({ privacy: createPrivacyGateway(), routerModel });
   const result = await plan({
@@ -45,4 +46,29 @@ test('planner requires a reply and missing choice before selecting clarification
   assert.equal(result.plan.reply, 'Hangi dönemi karşılaştırmamı istersiniz?');
   assert.match(prompts[0]!, /Optional filters and presentation choices do not require clarification/u);
   assert.match(prompts[0]!, /Do not treat execution failure or unavailable evidence as user ambiguity/u);
+});
+
+test('planner retries an incomplete no-tool decision and selects authorized recovery', async () => {
+  let calls = 0;
+  const routerModel = {
+    withStructuredOutput: () => ({ invoke: async () => ({ parsed: ++calls === 1
+      ? { operation: 'respond', route: 'workspace', evidenceAssessment: { status: 'insufficient', evidenceIds: [], gaps: ['overtime total'] } }
+      : { operation: 'registered_tool', route: 'workspace', toolId: 'sql_analytics',
+          resolvedRequest: 'Calculate total overtime for November 2026.',
+          scopeResolution: { relation: 'new', constraints: [{ dimension: 'period', value: 'November 2026' }], removedDimensions: [] } } }) }),
+  } as any;
+  const plan = createPlannerNode({ privacy: createPrivacyGateway(), routerModel, model: routerModel });
+  const result = await plan({
+    message: 'Calculate total overtime for November 2026.', history: [], memories: [],
+    principal: { userId: 'user-a', tenantId: 'tenant-a', authMethod: 'jwt' },
+    signal: new AbortController().signal, requestId: 'evidence-recovery',
+    runtime: { router: { provider: 'openai', model: 'router-test', apiKey: 'test' }, planner: { provider: 'openai', model: 'planner-test', apiKey: 'test' } } as any,
+    planningAttempts: 1, catalog: [{ id: 'sql_analytics', name: 'SQL Analytics', description: 'Authorized SQL analytics', inputSchema: {}, version: '1' } as any],
+    pendingToolCall: null, llmCalls: 0,
+  });
+  assert.equal(calls, 2);
+  assert.equal(result.plan.operation, 'registered_tool');
+  assert.equal(result.plan.toolId, 'sql_analytics');
+  assert.equal(result.plan.resolvedRequest, 'Calculate total overtime for November 2026.');
+  assert.equal(result.llmCalls, 2);
 });

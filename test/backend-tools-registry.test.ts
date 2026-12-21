@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { BackendTools, retryTransientCustomGet } from '../src/agent/tools/backend-tools.js';
 import { validateAtomicSqlDatabaseTarget } from '../src/agent/semantic/atomic-sql-analytics.service.js';
 import { CustomToolError } from '../src/agent/tools/custom-http-tool.js';
-import { builtinToolSchemas, createAgentToolRegistry, sqlAnalyticsEvidence } from '../src/agent/tools/tool-registry.js';
+import { builtinToolSchemas, createAgentToolRegistry, plannedToolSelections, sqlAnalyticsEvidence } from '../src/agent/tools/tool-registry.js';
 import type { PrismaService } from '../src/prisma/prisma.service.js';
 import { decryptCredential, encryptCredential } from '../src/llm-admin/provider-credentials.js';
 
@@ -57,9 +57,14 @@ test('SQL analytics evidence preserves validated date formats in its output sche
 });
 
 test('SQL row caps distinguish ordered Top-N from possible truncation', () => {
-  const topN = sqlAnalyticsEvidence({ columns: [], limitReached: true, orderedTopNEligible: true, resultScope: 'requested_top_n' });
+  const topN = sqlAnalyticsEvidence({ columns: [], limitReached: true, orderedTopNEligible: true,
+    topNCompleteness: 'complete', resultScope: 'requested_top_n' });
   assert.equal(topN.execution.evidence.completeness, 'complete');
   assert.equal(topN.execution.evidence.reason, 'intentional_top_n');
+  const cappedPartitions = sqlAnalyticsEvidence({ columns: [], limitReached: true, orderedTopNEligible: true,
+    topNCompleteness: 'not_assessed', resultScope: 'requested_top_n' });
+  assert.equal(cappedPartitions.execution.evidence.completeness, 'not_assessed');
+  assert.equal(cappedPartitions.execution.evidence.reason, 'possible_row_truncation');
   const possibleTruncation = sqlAnalyticsEvidence({ columns: [], limitReached: true, resultScope: 'all_matching' });
   assert.equal(possibleTruncation.execution.evidence.completeness, 'not_assessed');
   assert.equal(possibleTruncation.execution.evidence.reason, 'possible_row_truncation');
@@ -196,6 +201,13 @@ test('SQL analytics requires a self-contained task and forwards it to the query 
   assert.equal(result.status, 'executed');
   assert.equal(receivedTask, 'Total daily reports for November.');
   assert.equal((result as any).result.execution.evidence.completeness, 'not_assessed');
+});
+
+test('SQL tool task comes from the canonical resolved request', () => {
+  assert.deepEqual(plannedToolSelections({ operation: 'registered_tool', toolId: 'sql_analytics',
+    args: { task: 'stale partial task' } }, 'complete resolved SQL request'), [
+    { id: 'sql_analytics', args: { task: 'complete resolved SQL request' } },
+  ]);
 });
 
 test('Atomic SQL database target requires a configured PostgreSQL host and database', () => {

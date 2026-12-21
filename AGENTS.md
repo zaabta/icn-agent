@@ -66,3 +66,154 @@ This project is indexed by GitNexus as **agent** (2935 symbols, 7347 relationshi
 - Shared privacy policy and masking code lives in `src/privacy/`.
 - Agent orchestration belongs in `src/agent/graph/`, tool execution and registration in `src/agent/tools/`, and conversation memory/context in `src/agent/conversation/`.
 - Keep agent controllers, module wiring, and request service at `src/agent/`; import feature internals directly and add barrels only for intentional public APIs.
+
+## Engineering Quality and Controlled Implementation
+
+### Root Cause First
+
+- Identify the root cause before modifying code.
+- Trace the complete execution flow, not only the failing function.
+- Distinguish architectural defects from implementation defects.
+- Fix the underlying mechanism rather than individual symptoms.
+- Never introduce a special case merely to make one reported example work.
+- Do not use temporary workarounds as permanent solutions.
+
+### Architecture Preservation
+
+- Understand the existing architecture before proposing changes.
+- Reuse existing services, contracts, schemas, and execution pipelines.
+- Extend the responsible component instead of creating a parallel implementation.
+- Maintain a single source of truth for every responsibility.
+- Do not introduce unnecessary abstraction layers, wrappers, adapters, or services.
+- Do not introduce new libraries or infrastructure without explicit approval.
+- If an architectural change is necessary, explain its justification and obtain approval before implementing it.
+
+### Controlled Patch Workflow
+
+Work in small, independently verifiable patches.
+
+Each patch must have one clearly defined engineering objective.
+
+Before editing:
+
+1. Inspect the actual implementation.
+2. Perform GitNexus impact analysis.
+3. Identify the root cause.
+4. Identify existing reusable components.
+5. Define the affected files and expected behavior.
+6. Identify security and regression risks.
+
+During implementation:
+
+1. Modify only the files necessary for the objective.
+2. Preserve unrelated behavior and existing contracts.
+3. Preserve user modifications already present in the working tree.
+4. Avoid unrelated formatting, renaming, and refactoring.
+5. Add tests that reproduce the original problem.
+6. Implement the smallest complete architectural solution.
+
+After implementation:
+
+1. Review the complete git diff.
+2. Remove unnecessary or duplicated changes.
+3. Run the relevant regression and security tests.
+4. Run the backend build.
+5. Run GitNexus change analysis.
+6. Report actual results and limitations.
+7. Stop at the patch boundary.
+
+Do not automatically proceed to another roadmap item.
+
+### Generic Semantic Agent Rules
+
+The system must remain a generic semantic agent rather than a collection of question-specific handlers.
+
+- Business definitions belong in semantic metadata.
+- Analytical intent must be resolved dynamically.
+- SQL must be generated or compiled from validated semantic plans.
+- Do not introduce question-specific regex routing.
+- Do not introduce question-specific analytical SQL.
+- Do not hardcode user questions or expected answers.
+- Do not create separate analytical agents for individual business modules.
+- Do not duplicate semantic planning, identity resolution, evidence processing, or answer generation.
+
+Deterministic identity lookup, SQL compilation, validation, and result rendering are permitted and encouraged.
+
+### Security Invariants
+
+Never weaken existing security boundaries to make a feature work.
+
+Preserve:
+
+- Authentication and authorization.
+- Tenant isolation.
+- SQL validation.
+- Database access restrictions.
+- Privacy classification.
+- Data masking and restoration.
+- Audit logging.
+- Protected identity handling.
+
+Sensitive identity data must remain local unless explicitly authorized by the existing privacy policy.
+
+Security failures must fail closed. Never bypass a rejected query through an alternative execution path.
+
+### Regression Prevention
+
+- Existing passing tests must continue passing.
+- New tests must validate behavior, not merely implementation details.
+- Do not modify test expectations simply to make an implementation pass.
+- Do not remove failing tests.
+- Do not disable validation or error handling.
+- Test multiple equivalent question formulations.
+- Test negative cases, ambiguous requests, missing data, and unauthorized access.
+- Verify actual database behavior when changing SQL execution semantics.
+
+Passing unit tests alone do not prove successful integration.
+
+### Code Quality Review
+
+Before completing a patch, review the implementation for:
+
+- Duplicate responsibilities.
+- Hardcoded business logic.
+- Unnecessary complexity.
+- Dead code.
+- Excessive conditions and fallback paths.
+- Unnecessary LLM calls.
+- Redundant database queries.
+- Context loss.
+- Security regressions.
+- Unbounded execution or data retrieval.
+
+Do not introduce additional complexity without a demonstrated requirement.
+
+### Definition of Done
+
+A patch is complete only when:
+
+- The root cause is addressed.
+- The implementation respects the existing architecture.
+- The requested behavior is implemented.
+- Relevant regression tests pass.
+- Security boundaries remain intact.
+- The backend build passes.
+- The complete diff has been reviewed.
+- Remaining limitations are explicitly documented.
+
+Never claim completion based on assumptions.
+
+### Required Delivery Report
+
+For every patch, report:
+
+- Root cause.
+- Chosen architectural solution.
+- Modified files and reasons.
+- Existing components reused.
+- Security impact.
+- Tests executed and actual results.
+- Build status.
+- Remaining limitations.
+
+Do not commit, push, deploy, or begin the next patch without explicit user approval.

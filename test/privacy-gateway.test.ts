@@ -59,6 +59,20 @@ test('external requests are masked and answer references restore locally', async
   assert.doesNotMatch(JSON.stringify(metrics), /Ahmet Yılmaz|102938|ali@example\.test/);
 });
 
+test('the shared gateway masks lowercase Turkish identity spellings with correct source offsets', () => {
+  for (const name of ['omar yılmaz', 'ömer yilmaz']) {
+    const privacy = createPrivacyGateway();
+    const protectedText = privacy.protectIdentityText(`🧭 ${name}: 2026 overtime`);
+    assert.doesNotMatch(protectedText, new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu'));
+    assert.match(protectedText, /^🧭 ⟦VALUE:STRING:/u);
+    assert.match(privacy.restoreForTool(protectedText) as string, new RegExp(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu'));
+  }
+  const privacy = createPrivacyGateway();
+  const twoNames = privacy.protectIdentityText('omar yılmaz and ahmet yıLmaz overtime');
+  assert.doesNotMatch(twoNames, /omar yılmaz|ahmet yıLmaz/iu);
+  assert.equal((twoNames.match(/⟦VALUE:STRING:/g) ?? []).length, 2);
+});
+
 test('privacy controls independently disable reversible masking and answer restoration', () => {
   const schema = {
     type: 'object',

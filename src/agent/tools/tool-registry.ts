@@ -113,13 +113,14 @@ export function sqlAnalyticsEvidence(result: unknown) {
     columns?: Array<{ name: string; type: string; format?: string; classification: string }>;
     limitReached?: boolean;
     orderedTopNEligible?: boolean;
+    topNCompleteness?: 'complete' | 'not_assessed' | 'not_applicable';
     resultScope?: 'all_matching' | 'requested_top_n' | 'unknown';
     sqlReview?: { decision?: string };
   };
   const properties = Object.fromEntries((value.columns ?? []).map((column) => [column.name, {
     type: column.type === 'integer' || column.type === 'number' ? 'number' : column.type === 'boolean' ? 'boolean' : 'string',
     ...(column.format === 'date' || column.format === 'date-time' ? { format: column.format } : {}),
-    'x-sitepilot-security': column.classification === 'AGGREGATE' ? 'aggregate' : 'internal',
+    'x-sitepilot-security': column.classification === 'PERSONAL' ? 'personal' : column.classification === 'AGGREGATE' ? 'aggregate' : 'internal',
   }]));
   return {
     name: 'sql_analytics', kind: 'tool' as const, classification: 'AGGREGATE', result,
@@ -128,10 +129,11 @@ export function sqlAnalyticsEvidence(result: unknown) {
       status: 'completed' as const,
       evidence: {
         execution: 'completed' as const, authorization: 'authorized' as const,
-        completeness: value.resultScope === 'requested_top_n' && value.orderedTopNEligible || value.resultScope === 'all_matching' && !value.limitReached
+        completeness: value.resultScope === 'requested_top_n' && value.orderedTopNEligible && value.topNCompleteness === 'complete' || value.resultScope === 'all_matching' && !value.limitReached
           ? 'complete' as const : 'not_assessed' as const,
         intentSatisfied: false, answerVerified: 'unverified' as const,
-        reason: value.resultScope === 'requested_top_n' && value.orderedTopNEligible ? 'intentional_top_n'
+        reason: value.resultScope === 'requested_top_n' && value.orderedTopNEligible && value.topNCompleteness === 'complete' ? 'intentional_top_n'
+          : value.resultScope === 'requested_top_n' && value.limitReached ? 'possible_row_truncation'
           : value.resultScope === 'all_matching' && value.limitReached ? 'possible_row_truncation'
             : value.resultScope === 'all_matching' ? 'all_matching_rows_returned'
               : 'result_scope_unassessed',
@@ -186,7 +188,9 @@ export function plannedToolSelections(
         },
       ];
     if (step.operation === 'registered_tool' && step.toolId)
-      return [{ id: step.toolId, args: step.args ?? {} }];
+      return [{ id: step.toolId, args: step.toolId === 'sql_analytics'
+        ? { ...(step.args ?? {}), task: message }
+        : step.args ?? {} }];
     return [];
   });
   const seen = new Set<string>();

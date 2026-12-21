@@ -411,6 +411,7 @@ export function createLangGraphOrchestrator(deps: {
         runSqlAnalytics: deps.atomicSqlAnalytics?.isReady ? (task) => runAtomicSqlQuestion({
           service: deps.atomicSqlAnalytics!, question: task, originalRequest: state.message, history: state.history,
           runtime: state.runtime.planner, requestId: state.requestId, signal: state.signal, privacy,
+          principal: state.principal,
           model: deps.models?.planner,
           consumeLlmCall: () => {
             state.consumeLlmCall?.();

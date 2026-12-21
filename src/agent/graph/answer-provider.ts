@@ -395,9 +395,8 @@ export function createAnswerProvider(deps: {
     );
     const incomplete =
       executionIncomplete ||
-      (!prepared.promptResults.length &&
-        (plan.evidenceAssessment?.status === 'partial' ||
-          plan.evidenceAssessment?.status === 'insufficient'));
+      plan.evidenceAssessment?.status === 'partial' ||
+      plan.evidenceAssessment?.status === 'insufficient';
     // Prefer the already computed aggregate over model transcription.
     if (
       state.route === 'workspace' &&
@@ -906,7 +905,8 @@ export function createAnswerProvider(deps: {
           : ('not_required' as const),
       outcome:
         (state.route === 'conversation' ||
-          (boundedResults.length > 0 && result.parsed.answerStatus === 'answered')) &&
+          (boundedResults.length > 0 && (result.parsed.answerStatus === 'answered' ||
+            (result.parsed.answerStatus === 'partial' && plan.evidenceAssessment?.status === 'sufficient')))) &&
         !incomplete &&
         !evidenceOmitted
           ? ('success' as const)

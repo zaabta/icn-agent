@@ -1142,36 +1142,43 @@ test('a failed tool followed by respond terminates without a no-progress recover
   assert.equal(result.outcome, 'empty');
 });
 
-test('Agent answers accepted SQL analytics results through the answer model and restores cited protected values', async () => {
+test('full SQL answer graph keeps request privacy through routing, planning, review, and answer generation', async () => {
   let sqlGenerationPrompt = '';
   let agentPrompt = '';
   let answerPrompt = '';
   let answerCalls = 0;
   let executionCalls = 0;
+  const outboundPayloads: string[] = [];
   const planner: PlannerModel = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: any[]) => {
-      if (schema.shape?.decision) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+      const payload = JSON.stringify(messages);
+      outboundPayloads.push(payload);
       if (schema.shape?.sql) {
         sqlGenerationPrompt = JSON.stringify(messages);
-        return { parsed: { sql: 'SELECT count(*) AS report_count FROM report_assistant.reports LIMIT 1', parameters: [] } };
+        return { parsed: { decision: 'query', reason: null,
+          sql: 'SELECT r.report_date AS period, count(*) AS report_count FROM report_assistant.reports AS r GROUP BY r.report_date LIMIT 1', parameters: [] } };
       }
-      return { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } } };
+      if (schema.shape?.decision) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+      return { parsed: { route: 'workspace', operation: 'respond', contextRelevant: true,
+        resolvedRequest: 'Count Atomic daily reports.', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'], gaps: [] } } };
     } }),
   };
   const models = {
     router: { withStructuredOutput: () => ({ invoke: async (messages: any[]) => {
       agentPrompt = JSON.stringify(messages);
+      outboundPayloads.push(agentPrompt);
       return { parsed: { route: 'workspace', contextRelevant: false,
-        operation: 'registered_tool', toolId: 'sql_analytics', args: { task: 'Count Atomic daily reports.' } } };
+        operation: 'registered_tool', toolId: 'sql_analytics',
+        scopeResolution: { relation: 'new', constraints: [{ dimension: 'measure', value: 'daily report count' }], removedDimensions: [] },
+        resolvedRequest: 'Count Atomic daily reports.', args: { task: 'Count Atomic daily reports.' } } };
     } }) },
     planner,
     answer: { withStructuredOutput: () => ({ invoke: async (messages: any[]) => {
       answerPrompt = JSON.stringify(messages);
-      const cell = String(messages[1]?.content ?? '').match(/"evidenceId":"(T\d+:r1:c1)","row":1,"column":"report_count","value":"([^"]+)"/u);
-      assert.ok(cell);
+      outboundPayloads.push(answerPrompt);
+      assert.match(answerPrompt, /ICNCELL_/u);
       answerCalls++;
-      const value = answerCalls === 1 ? '⟦VALUE:NUMBER:[FR_NOT_FROM_EVIDENCE]⟧' : cell![2];
-      return { parsed: { claims: [{ text: `The report count is ${value}.`, evidenceIds: [answerCalls === 1 ? 'T999' : cell![1]] }], missingInformation: [] } };
+      return { parsed: { answer: 'The report count is 200000.', sourceIds: [], answerStatus: 'partial' } };
     } }) },
   } as any;
   const graph = createLangGraphOrchestrator({
@@ -1181,28 +1188,35 @@ test('Agent answers accepted SQL analytics results through the answer model and 
       getRelationships: () => getApprovedSqlRelationships(), execute: async (sql: string) => {
       executionCalls++;
       assert.match(sql, /report_assistant\.reports/);
-      return { columns: [{ name: 'report_count', type: 'integer', classification: 'AGGREGATE' }],
-        rows: [{ report_count: '200000' }], rowCount: 1,
+      return { columns: [{ name: 'period', type: 'string', classification: 'INTERNAL' },
+        { name: 'report_count', type: 'integer', classification: 'AGGREGATE' }],
+        rows: [{ period: '2026-11-01', report_count: '200000' }], rowCount: 1,
         sqlReview: { decision: 'accept' }, limitReached: false };
     } } as any,
     capabilities: { sqlAnalytics: true, rag: false, mcp: false, customTools: false },
   });
-  const result = await graph.invoke({ message: 'Analyze Atomic report data.', history: [], signal: new AbortController().signal });
+  const result = await graph.invoke({ message: 'ali@example.test: Analyze Atomic report data.', history: [], signal: new AbortController().signal });
   assert.match(agentPrompt, /sql_analytics/);
   assert.equal(executionCalls, 1);
   assert.match(sqlGenerationPrompt, /current request/u);
   assert.doesNotMatch(sqlGenerationPrompt, /generate_series|monthly department comparison/iu);
-  assert.match(answerPrompt, /Copy protected value markers exactly as supplied/u);
+  assert.match(answerPrompt, /ICNCELL_/u);
   assert.doesNotMatch(answerPrompt, /200000/);
-  assert.equal(answerCalls, 2);
+  assert.ok(outboundPayloads.every(payload => !/omar yılmaz|omar|yılmaz|11111111-1111-4111-8111-111111111111/iu.test(payload)));
+  assert.equal(answerCalls, 1);
   assert.deepEqual(result.toolsCalled, ['sql_analytics']);
   assert.equal(result.answer, 'The report count is 200000.');
-  assert.match(result.evidenceReferences[0]?.evidenceIds[0] ?? '', /^T\d+:r1:c1$/);
+  assert.deepEqual(result.evidenceReferences, []);
   assert.equal(result.outcome, 'success');
   assert.equal(result.verificationStatus, 'unverified');
 });
 
 test('answer from partial workspace evidence cannot have a successful outcome', async () => {
+  const modelSet = models({ operation: 'registered_tool', toolId: 'custom_count', args: {},
+    resolvedRequest: 'Check this authorized count.',
+    scopeResolution: { relation: 'new', constraints: [], removedDimensions: [] },
+    evidenceAssessment: { status: 'partial', evidenceIds: [], gaps: ['Additional evidence is missing.'] } },
+  { claims: [], missingInformation: [] }, undefined, undefined, 'workspace');
   const graph = createLangGraphOrchestrator({
     typegraph: typegraphFixture(), principal, runtime,
     backendTools: {
@@ -1210,11 +1224,9 @@ test('answer from partial workspace evidence cannot have a successful outcome', 
       execute: async () => ({ count: 3 }),
     } as any,
     onToolAudit: async () => undefined,
-    models: {
-      ...models({ operation: 'registered_tool', toolId: 'custom_count', args: {},
-        evidenceAssessment: { status: 'partial', evidenceIds: [], gaps: ['Additional evidence is missing.'] } },
-      { claims: [], missingInformation: [] }, undefined, undefined, 'workspace'),
-    },
+    models: { ...modelSet, answer: { withStructuredOutput: () => ({ invoke: async () => ({
+      parsed: { answer: 'I could not verify the complete result.', sourceIds: [], answerStatus: 'partial' },
+    }) }) } },
   });
   const result = await graph.invoke({ message: 'Check this authorized count.', history: [], signal: new AbortController().signal });
   assert.equal(result.terminationReason, 'evidence_incomplete');

@@ -25,7 +25,6 @@ const recoveryGuidance: Readonly<Record<string, string>> = Object.freeze({
   scope_required: 'For initial workspace operations other than clarify, provide scopeResolution and a complete nonempty resolvedRequest.',
   scope_dimensions_invalid: 'Use unique dimension names. Removed dimensions must not remain active and require relation change.',
   changed_scope_requires_retrieval: 'For changed scope without current results or a valid localMeasure, select authorized retrieval rather than respond.',
-  sql_task_mismatch: 'Set args.task to exactly the same complete string as resolvedRequest for sql_analytics.',
   missing_scope_requires_clarify: 'If essential information is missing, select clarify with nonempty missingFields and a concise reply, omitting toolId, args, steps, query, localMeasure and allRows. If no essential information is missing, omit missingFields and select the appropriate operation.',
   followup_scope_required: 'Provide a self-contained resolvedRequest preserving applicable inherited scope.',
   clarify_has_execution_fields: 'For clarify omit toolId, args, steps, query, localMeasure and allRows; include reply and nonempty missingFields.',
@@ -40,6 +39,7 @@ const recoveryGuidance: Readonly<Record<string, string>> = Object.freeze({
   assessment_wrong_turn: 'Use current T evidence when current results exist; otherwise only eligible P evidence for a related request.',
   assessment_new_scope: 'This is a new unrelated scope. Select an authorized retrieval action with the new resolvedRequest; omit localMeasure and prior evidence IDs.',
   assessment_context_unrelated: 'Previous evidence cannot answer an unrelated request. Select an authorized retrieval action for the current scope.',
+  evidence_recovery_required: 'Evidence is incomplete. Select an authorized retrieval action if one can address the gap; otherwise set recoveryAction to partial or stop. Do not claim sufficient evidence.',
 });
 function recoveryDetails(issue: z.ZodIssue) {
   const code = issue.code === 'custom' ? issue.params?.recoveryCode : undefined;

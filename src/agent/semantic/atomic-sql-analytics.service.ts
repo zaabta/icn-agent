@@ -4,8 +4,10 @@ import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/commo
 import { PrismaClient } from '@prisma/client';
 import { Pool } from 'pg';
 import { config } from '../../config.js';
+import type { AuthPrincipal } from '../../auth/auth.types.js';
+import { resolveLocalPersonnelIdentity, resolveLocalPersonnelNames } from './local-personnel-identity.js';
 import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
-import { validateAtomicSql, getApprovedSqlRelationships, type SqlRelationship, type SqlParameter, type SqlSchema } from './sql-query-validator.js';
+import { validateAtomicSql, getApprovedSqlRelationships, type SqlIdentityAuthorization, type SqlRelationship, type SqlParameter, type SqlSchema } from './sql-query-validator.js';
 
 const MAX_RESULT_ROWS = 100;
 const MAX_RESULT_BYTES = 100_000;
@@ -60,6 +62,7 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
   private ready = false;
   private catalog?: SqlSchema;
   private relationships: SqlRelationship[] = [];
+  private readonly identityGrants = new WeakMap<SqlIdentityAuthorization, { principal: AuthPrincipal; requestId: string }>();
 
   async onModuleInit() {
     if (!config.semanticDatabaseUrl) return;
@@ -188,6 +191,47 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
     }, { isolationLevel: 'RepeatableRead', maxWait: 3000, timeout: 12000 });
   }
 
+  async resolvePersonnelIdentity(name: string) {
+    if (!this.ready || !this.prisma) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
+    return this.prisma.$transaction(async tx => {
+      await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
+      await tx.$executeRawUnsafe('SET LOCAL search_path TO pg_catalog');
+      return resolveLocalPersonnelIdentity(tx, name);
+    }, { isolationLevel: 'RepeatableRead', maxWait: 3000, timeout: 5000 });
+  }
+
+  canUsePersonnelIdentity(principal: AuthPrincipal) {
+    return Boolean(this.ready && principal.userId && principal.tenantId && principal.authMethod === 'jwt' &&
+      principal.tenantId === process.env.ICN_PERSONNEL_FM_TENANT_ID);
+  }
+
+  async authorizePersonnelIdentity(input: {
+    principal: AuthPrincipal; requestId: string; source: string; column: string;
+    include: boolean; name?: string;
+  }): Promise<SqlIdentityAuthorization | undefined> {
+    const { principal, requestId, source, column, include, name } = input;
+    if (!requestId || (include ? Boolean(name) : !name)) return undefined;
+    const relationship = this.getRelationships().find(rule => rule.cardinality === 'many-to-one' &&
+      rule.many === source && rule.one === 'public.personnel' &&
+      rule.columns.split('=').includes(column) && rule.columns.split('=').includes('public.personnel.id'));
+    const parts = column.split('.');
+    const metadata = parts.length === 3 ? this.getSchemaCatalog()[parts.slice(0, 2).join('.')]?.columns[parts[2]!] : undefined;
+    if (!relationship || parts.slice(0, 2).join('.') !== source || metadata?.classification !== 'PERSONAL' || metadata.selectable) return undefined;
+    if (!this.canUsePersonnelIdentity(principal)) throw new Error('SQL_SEMANTIC_IDENTITY_UNAUTHORIZED');
+    let ids: string[] = [];
+    if (!include && name) {
+      const match = await this.resolvePersonnelIdentity(name);
+      if (match.status !== 'exact') return undefined;
+      ids = [match.person.id];
+    }
+    const grant: SqlIdentityAuthorization = Object.freeze({
+      column, outputAlias: 'personnel_ref', include, ids: Object.freeze(ids), requestId,
+      tenantId: principal.tenantId, userId: principal.userId, source,
+    });
+    this.identityGrants.set(grant, { principal: { ...principal }, requestId });
+    return grant;
+  }
+
   get isReady() { return this.ready; }
 
   // Request-local, bounded lookup. No discovered values leave this method.
@@ -209,13 +253,23 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
     return result.rows.length === 1 && typeof result.rows[0]?.matched_value === 'string' && result.rows[0].matched_value !== value;
   }
 
-  async execute(sql: string, parameters: SqlParameter[], signal?: AbortSignal, timeoutMs = QUERY_TIMEOUT_MS) {
+  async execute(sql: string, parameters: SqlParameter[], signal?: AbortSignal, timeoutMs = QUERY_TIMEOUT_MS,
+    identity?: SqlIdentityAuthorization, authorization?: { principal: AuthPrincipal; requestId: string }) {
     const queryTimeout = Math.max(1, Math.min(QUERY_TIMEOUT_MS, Math.floor(timeoutMs)));
     if (!this.prisma || !this.ready) throw new Error('SEMANTIC_DATABASE_UNAVAILABLE');
     if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
-    const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), this.getRelationships());
+    if (identity) {
+      const grant = this.identityGrants.get(identity);
+      if (!grant || !authorization || grant.requestId !== authorization.requestId ||
+          identity.requestId !== authorization.requestId || grant.principal.userId !== authorization.principal.userId ||
+          grant.principal.tenantId !== authorization.principal.tenantId || grant.principal.authMethod !== authorization.principal.authMethod ||
+          identity.userId !== authorization.principal.userId || identity.tenantId !== authorization.principal.tenantId ||
+          identity.ids.some(id => !/^[0-9a-f-]{36}$/i.test(id)))
+        throw new Error('SQL_SEMANTIC_IDENTITY_AUTHORIZATION_INVALID');
+    }
+    const validated = await validateAtomicSql(sql, parameters, this.getSchemaCatalog(), this.getRelationships(), identity);
     try {
-      const { rows, snapshot } = await this.prisma.$transaction(async (tx) => {
+      const { rows, snapshot, names } = await this.prisma.$transaction(async (tx) => {
         await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY');
         await tx.$executeRawUnsafe('SET LOCAL search_path TO pg_catalog');
         await tx.$executeRawUnsafe(`SET LOCAL statement_timeout = '${queryTimeout}ms'`);
@@ -226,7 +280,9 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
           'SELECT pg_current_snapshot()::text AS snapshot');
         const snapshot = snapshots[0]?.snapshot;
         const rows = await tx.$queryRawUnsafe<Record<string, unknown>[]>(validated.sql, ...validated.parameters);
-        return { rows, snapshot };
+        const ids = identity?.include ? [...new Set(rows.map(row => row[identity.outputAlias]).filter((id): id is string => typeof id === 'string'))] : [];
+        const names = identity?.include ? await resolveLocalPersonnelNames(tx, ids) : undefined;
+        return { rows, snapshot, names };
       }, { isolationLevel: 'RepeatableRead', maxWait: 3_000, timeout: queryTimeout + 3_000 });
       if (rows.length > MAX_RESULT_ROWS) throw new Error('SQL_RESULT_LIMIT_EXCEEDED');
       if (signal?.aborted) throw new Error('SQL_QUERY_CANCELLED');
@@ -236,9 +292,14 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
             ? (value as { toFixed: () => string }).toFixed()
             : value instanceof Date ? value.toISOString() : value,
       ])));
+      if (identity?.include) {
+        const ids = [...new Set(normalizedRows.map(row => row[identity.outputAlias]).filter((id): id is string => typeof id === 'string'))];
+        if (ids.some(id => !snapshot || typeof names?.get(id) !== 'string')) throw new Error('SQL_SEMANTIC_IDENTITY_ENRICHMENT_FAILED');
+        for (const row of normalizedRows) row[identity.outputAlias] = names!.get(String(row[identity.outputAlias]));
+      }
       if (Buffer.byteLength(JSON.stringify(normalizedRows), 'utf8') > MAX_RESULT_BYTES) throw new Error('SQL_RESULT_SIZE_LIMIT_EXCEEDED');
       return {
-        columns: validated.columns, rows: normalizedRows, rowCount: normalizedRows.length,
+        columns: validated.columns.map(column => identity?.include && column.name === identity.outputAlias ? { ...column, classification: 'PERSONAL' } : column), rows: normalizedRows, rowCount: normalizedRows.length,
         limitReached: normalizedRows.length >= validated.limit, hasOrdering: validated.hasOrdering,
         orderedTopNEligible: validated.hasOrdering, resultStructure: validated.resultStructure,
         semanticContract: validated.semanticContract,

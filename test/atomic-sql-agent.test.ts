@@ -11,6 +11,7 @@ test('a repeated SQL candidate gets one bounded generation recovery before execu
   let llmCalls = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
+      if (schema.shape?.planJson) return { parsed: { planJson: 'null' } };
       if (schema.shape?.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       queryCalls++;
       return { parsed: {
@@ -24,6 +25,7 @@ test('a repeated SQL candidate gets one bounded generation recovery before execu
   };
 
   const result = await runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: {
       getSchemaCatalog: () => ATOMIC_SQL_SCHEMA,
       getRelationships: () => getApprovedSqlRelationships(),
@@ -40,11 +42,11 @@ test('a repeated SQL candidate gets one bounded generation recovery before execu
     consumeLlmCall: () => { llmCalls++; },
   });
   assert.equal(result.rows[0]?.reports, 2);
-  assert.equal(result.generationAttempts, 3);
+  assert.equal(result.generationAttempts, 4);
 
   assert.equal(queryCalls, 3);
   assert.equal(executions, 2);
-  assert.equal(llmCalls, 5);
+  assert.equal(llmCalls, 6);
 });
 
 test('LLM SQL review rejects a candidate before execution and repairs it', async () => {
@@ -55,6 +57,7 @@ test('LLM SQL review rejects a candidate before execution and repairs it', async
   const reviewPrompts: string[] = [];
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
+      if (schema.shape?.planJson) return { parsed: { planJson: 'null' } };
       if (schema.shape?.resultScope) {
         checkerCalls++;
         reviewPrompts.push(JSON.stringify(messages));
@@ -69,6 +72,7 @@ test('LLM SQL review rejects a candidate before execution and repairs it', async
     } }),
   };
   const result = await runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: { getSchemaCatalog: () => ATOMIC_SQL_SCHEMA, getRelationships: () => getApprovedSqlRelationships(),
       execute: async () => { executions++; return { columns: [{ name: 'reports', type: 'integer' }], rows: [{ reports: 4 }], rowCount: 1 }; } } as any,
     question: 'Report count', history: [], runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
@@ -80,6 +84,8 @@ test('LLM SQL review rejects a candidate before execution and repairs it', async
   assert.equal(executions, 1);
   assert.match(generationPrompts[0]!, /exact schema-qualified relations/u);
   assert.match(generationPrompts[0]!, /verified business metadata/u);
+  assert.match(generationPrompts[0]!, /runtime personnel identity capability/u);
+  assert.doesNotMatch(generationPrompts[0]!, /not provided by this catalog/u);
   assert.match(generationPrompts[0]!, /public\.attendance_devamsiz_runs/u);
   assert.match(generationPrompts[0]!, /public\.attendance_devamsiz_deliveries/u);
   assert.match(generationPrompts[0]!, /smtp_accepted_at/u);
@@ -95,6 +101,7 @@ test('prevalidates SQL security before sending a candidate to the LLM reviewer',
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
+      if (schema.shape?.planJson) return { parsed: { planJson: 'null' } };
       if (schema.shape?.resultScope) {
         checkerCalls++;
         return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
@@ -106,6 +113,7 @@ test('prevalidates SQL security before sending a candidate to the LLM reviewer',
     } }),
   };
   const result = await runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: { getSchemaCatalog: () => ATOMIC_SQL_SCHEMA, getRelationships: () => getApprovedSqlRelationships(),
       execute: async () => { executions++; return { columns: [{ name: 'reports', type: 'integer' }], rows: [{ reports: 4 }], rowCount: 1 }; } } as any,
     question: 'Report count', history: [], runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
@@ -123,6 +131,7 @@ test('rejects unresolved privacy references before SQL review or database execut
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
+      if (schema.shape?.planJson) return { parsed: { planJson: 'null' } };
       if (schema.shape?.resultScope) {
         checkerCalls++;
         return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
@@ -134,6 +143,7 @@ test('rejects unresolved privacy references before SQL review or database execut
     } }),
   };
   await assert.rejects(runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: { getSchemaCatalog: () => ATOMIC_SQL_SCHEMA, getRelationships: () => getApprovedSqlRelationships(),
       execute: async () => { executions++; return { columns: [{ name: 'reports', type: 'integer' }], rows: [{ reports: 4 }], rowCount: 1 }; } } as any,
     question: 'Report count', history: [], runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
@@ -151,6 +161,7 @@ test('repairs deterministic SQL validation failures without forwarding parameter
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
       seenPrompts.push(JSON.stringify(messages));
+      if (schema.shape?.planJson) return { parsed: { planJson: 'null' } };
       if (schema.shape?.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       generatedQueries++;
       return { parsed: generatedQueries === 1 ? {
@@ -165,6 +176,7 @@ test('repairs deterministic SQL validation failures without forwarding parameter
     } }),
   };
   const result = await runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: {
       getSchemaCatalog: () => ATOMIC_SQL_SCHEMA,
       getRelationships: () => getApprovedSqlRelationships(),
@@ -183,13 +195,13 @@ test('repairs deterministic SQL validation failures without forwarding parameter
   });
 
   assert.equal(result.rows[0]?.hours, '42.5');
-  assert.equal(result.generationAttempts, 2);
+  assert.equal(result.generationAttempts, 3);
   assert.equal(generatedQueries, 2);
   assert.equal(executions, 2);
-  assert.match(seenPrompts[2]!, /rejectedCandidates/u);
-  assert.match(seenPrompts[2]!, /whereClause\.args\[0\]/u);
-  assert.match(seenPrompts[2]!, /A_Const/u);
-  assert.doesNotMatch(seenPrompts[2]!, /secret-parameter-sentinel/u);
+  assert.match(seenPrompts[3]!, /rejectedCandidates/u);
+  assert.match(seenPrompts[3]!, /whereClause\.args\[0\]/u);
+  assert.match(seenPrompts[3]!, /A_Const/u);
+  assert.doesNotMatch(seenPrompts[3]!, /secret-parameter-sentinel/u);
 });
 
 test('does not retry non-SQL execution failures', async () => {
@@ -197,12 +209,14 @@ test('does not retry non-SQL execution failures', async () => {
   let executions = 0;
   const model = {
     withStructuredOutput: (schema: any) => ({ invoke: async () => {
+      if (schema.shape?.planJson) return { parsed: { planJson: 'null' } };
       if (schema.shape?.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
       queryCalls++;
       return { parsed: { decision: 'query', reason: null, sql: 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),
   };
   await assert.rejects(runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: {
       getSchemaCatalog: () => ATOMIC_SQL_SCHEMA,
       getRelationships: () => getApprovedSqlRelationships(),

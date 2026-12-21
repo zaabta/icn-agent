@@ -1,6 +1,6 @@
 // Local identity lookup only; callers must enforce tenant and user authorization.
 // Never pass the returned identity or candidate list to an external model.
-type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T> };
+type Read = { $queryRaw<T>(query: TemplateStringsArray, ...values: unknown[]): PromiseLike<T>; $queryRawUnsafe?<T>(query: string, ...values: unknown[]): PromiseLike<T> };
 type Person = { id: string; name: string };
 export type IdentityMatch = { status: 'exact'; person: Person } | { status: 'suggestion'; person: Person } | { status: 'missing' } | { status: 'ambiguous' } | { status: 'limit' };
 export const fold = (s: string) => s.toLowerCase().replace(/ı/g, 'i').normalize('NFD')
@@ -24,4 +24,12 @@ export async function resolveLocalPersonnelIdentity(db: Read, name: string): Pro
   if (!candidates.length) return { status: 'missing' };
   if (candidates.length !== 1) return { status: 'ambiguous' };
   return { status: exact.length ? 'exact' : 'suggestion', person: candidates[0]! };
+}
+
+export async function resolveLocalPersonnelNames(db: Read, ids: readonly string[]) {
+  if (!ids.length || !db.$queryRawUnsafe) return new Map<string, string>();
+  const rows = await db.$queryRawUnsafe<Array<Person>>(
+    'SELECT id, first_name || \' \' || last_name AS name FROM public.personnel WHERE id = ANY($1::uuid[])', [...new Set(ids)],
+  );
+  return new Map(rows.filter((row) => row.id && row.name).map(({ id, name }) => [id, name]));
 }
