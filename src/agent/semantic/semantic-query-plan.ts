@@ -84,13 +84,13 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
       if (ids.some(id => !id || !personnelIdPattern.test(id)) || new Set(ids).size !== ids.length) return fail();
       predicates.push('(' + ids.map(id => {
         parameters.push(id!);
-        return `${identitySql} = $${parameters.length}`;
+        return `${identitySql} = $${parameters.length}::uuid`;
       }).join(' OR ') + ')');
     } else if (reference !== null) {
       const resolved = identityContext.references.get(reference);
       if (!resolved || !personnelIdPattern.test(resolved.id)) throw new Error('SQL_SEMANTIC_IDENTITY_REFERENCE_INVALID');
       parameters.push(resolved.id);
-      predicates.push(`${identitySql} = $${parameters.length}`);
+      predicates.push(`${identitySql} = $${parameters.length}::uuid`);
     }
   }
   const partitions = plan.partitionBy ?? [];
