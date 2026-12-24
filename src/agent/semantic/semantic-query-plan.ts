@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { approvedPersonnelIdentityColumn, personnelIdPattern } from './local-personnel-identity.js';
 import type { SqlSchema, SqlRelationship } from './sql-query-validator.js';
 
 const field = z.string().min(1).max(200);
@@ -6,7 +7,7 @@ const filter = z.object({ column: field, operator: z.enum(['=', '<>', '<', '>', 
 export const semanticQueryPlanSchema = z.object({
   source: field,
   dimensions: z.array(field).max(8),
-  measure: z.object({ operation: z.enum(['count', 'sum', 'avg', 'min', 'max']), column: field.nullable() }).strict(),
+  measure: z.object({ operation: z.enum(['count', 'sum', 'avg', 'min', 'max', 'lookup']), column: field.nullable() }).strict(),
   filters: z.array(filter).max(16),
   periodComparison: z.object({
     firstLabel: z.string().trim().min(1).max(100), firstFilters: z.array(filter).min(1).max(8),
@@ -16,7 +17,7 @@ export const semanticQueryPlanSchema = z.object({
   direction: z.enum(['asc', 'desc']).optional(),
   partitionBy: z.array(field).max(7).optional(),
   withTies: z.boolean().optional(),
-  identity: z.object({ column: field, reference: z.string().max(200).nullable(), include: z.boolean() }).strict().optional(),
+  identity: z.object({ column: field, reference: z.string().max(200).nullable(), references: z.array(z.string().max(200)).min(2).max(32).optional(), include: z.boolean() }).strict().optional(),
   having: z.object({ operator: z.enum(['>', '>=', '<', '<=']), value: z.string().max(250) }).strict().optional(),
 }).strict();
 export type SemanticQueryPlan = z.infer<typeof semanticQueryPlanSchema>;
@@ -68,18 +69,26 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
   });
   let identitySql: string | undefined;
   if (plan.identity) {
-    const { column, reference, include } = plan.identity;
+    const { column, reference, include, references } = plan.identity;
+    const boundedLookup = Boolean(references?.length);
+    if (boundedLookup && (plan.source !== 'public.personnel' || column !== 'public.personnel.id' ||
+        plan.measure.operation !== 'lookup' || !include || reference !== null || plan.filters.length ||
+        new Set(references).size !== references!.length)) return fail();
     const parts = column.split('.');
-    const origin = parts.length === 3 ? column : '';
-    const relationship = relationships.find(rule => rule.cardinality === 'many-to-one' && rule.many === plan.source &&
-      rule.one === 'public.personnel' && rule.columns.split('=').includes(origin) &&
-      rule.columns.split('=').includes('public.personnel.id'));
-    const entry = parts.length === 3 ? schema[parts.slice(0, 2).join('.')]?.columns[parts[2]!] : undefined;
-    if (!identityContext?.authorized || !relationship || !entry || entry.classification !== 'PERSONAL' || entry.selectable || parts.slice(0, 2).join('.') !== plan.source || include === (reference !== null)) return fail();
+    if (!identityContext?.authorized ||
+        !approvedPersonnelIdentityColumn(plan.source, column, include, schema, relationships, boundedLookup) ||
+        (!boundedLookup && include === (reference !== null))) return fail();
     identitySql = `${aliases.get(plan.source)}.${ident(parts[2]!)}`;
-    if (reference !== null) {
+    if (references?.length) {
+      const ids = references.map(ref => identityContext.references.get(ref)?.id);
+      if (ids.some(id => !id || !personnelIdPattern.test(id)) || new Set(ids).size !== ids.length) return fail();
+      predicates.push('(' + ids.map(id => {
+        parameters.push(id!);
+        return `${identitySql} = $${parameters.length}`;
+      }).join(' OR ') + ')');
+    } else if (reference !== null) {
       const resolved = identityContext.references.get(reference);
-      if (!resolved || !/^[0-9a-f-]{36}$/i.test(resolved.id)) throw new Error('SQL_SEMANTIC_IDENTITY_REFERENCE_INVALID');
+      if (!resolved || !personnelIdPattern.test(resolved.id)) throw new Error('SQL_SEMANTIC_IDENTITY_REFERENCE_INVALID');
       parameters.push(resolved.id);
       predicates.push(`${identitySql} = $${parameters.length}`);
     }
@@ -90,11 +99,22 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
   if ((partitions.length || plan.withTies || plan.direction !== undefined) && plan.top === null) return fail();
   if (partitions.length && partitions.length >= dimensions.length && !plan.identity?.include) return fail();
   const measure = plan.measure;
+  if (measure.operation === 'lookup') {
+    if (measure.column !== null || plan.source !== 'public.personnel' ||
+        (!plan.identity?.reference && !plan.identity?.references?.length) || (plan.identity.include && !plan.identity.references?.length) || !dimensions.length ||
+        dimensions.some(d => d.rel !== plan.source) || new Set(plan.dimensions).size !== dimensions.length ||
+        plan.top !== null || plan.periodComparison || plan.having || partitions.length || plan.direction || plan.withTies)
+      return fail();
+    return {
+      sql: `SELECT ${plan.identity.references?.length ? identitySql + ' AS ' + ident('personnel_ref') + ', ' : ''}${dimensions.map((d, i) => `${d.sql} AS ${ident(labels[i]!)}`).join(', ')} FROM ${relation(plan.source)} AS s0 WHERE ${predicates.join(' AND ')} LIMIT ${maxRows}`,
+      parameters,
+    };
+  }
   const m = measure.column === null ? null : resolve(measure.column);
   if (measure.operation === 'count' ? m !== null : !m || m.rel !== plan.source || !['integer', 'numeric', 'number'].includes(m.type)) throw new UnsupportedSemanticPlanError();
   const aggregate = measure.operation === 'count' ? 'COUNT(*)' : `${measure.operation.toUpperCase()}(${m!.sql})`;
   if (plan.periodComparison) {
-    if (plan.identity || plan.top !== null || plan.having || partitions.length || plan.direction || plan.withTies) throw new UnsupportedSemanticPlanError();
+    if (plan.identity?.include || plan.top !== null || plan.having || partitions.length || plan.direction || plan.withTies) throw new UnsupportedSemanticPlanError();
     const comparison = plan.periodComparison;
     const firstByKey = new Map(comparison.firstFilters.map(({ column, operator, value }) => [`${column}:${operator}`, value]));
     const secondByKey = new Map(comparison.secondFilters.map(({ column, operator, value }) => [`${column}:${operator}`, value]));
@@ -113,6 +133,7 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
     }).join(' AND ');
     const firstPredicate = periodPredicate(comparison.firstFilters);
     const secondPredicate = periodPredicate(comparison.secondFilters);
+    predicates.push(`((${firstPredicate}) OR (${secondPredicate}))`);
     const groups = dimensions.map((dimension, index) => `${dimension.sql} AS ${ident(labels[index]!)}`);
     const grouped = `SELECT ${[...groups, `${aggregate} FILTER (WHERE ${firstPredicate}) AS first_value`, `${aggregate} FILTER (WHERE ${secondPredicate}) AS second_value`].join(', ')} FROM ${relation(plan.source)} AS s0 ${joins.join(' ')}${predicates.length ? ` WHERE ${predicates.join(' AND ')}` : ''}${dimensions.length ? ` GROUP BY ${dimensions.map((dimension) => dimension.sql).join(', ')}` : ''}`;
     parameters.push(comparison.firstLabel);
@@ -128,7 +149,7 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
       `$${firstLabelParameter}::text AS first_period_label`, 'period_values.first_value AS first_period_value',
       `$${secondLabelParameter}::text AS second_period_label`, 'period_values.second_value AS second_period_value',
       '(period_values.second_value - period_values.first_value) AS difference',
-      `((period_values.second_value - period_values.first_value) / NULLIF(period_values.first_value, $${zeroParameter}::numeric) * $${scaleParameter}::numeric) AS percentage_change`,
+      `((period_values.second_value - period_values.first_value)::numeric / NULLIF(period_values.first_value, $${zeroParameter}::numeric) * $${scaleParameter}::numeric) AS percentage_change`,
     ];
     const sql = `WITH period_values AS (${grouped}) SELECT ${output.join(', ')} FROM period_values${labels.length ? ` ORDER BY ${labels.map((label) => `period_values.${ident(label)} ASC`).join(', ')}` : ''} LIMIT ${maxRows}`;
     return { sql, parameters };

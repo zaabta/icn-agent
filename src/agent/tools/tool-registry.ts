@@ -1,3 +1,4 @@
+import type { LocalPersonnelReference } from '../../privacy/privacy-gateway.js';
 import type { SemanticScope } from '../semantic/scope-continuity.js';
 import { z } from 'zod';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
@@ -47,6 +48,8 @@ export const builtinToolSchemas = {
 
 export type ToolCatalogEntry = { id: string; description: string; input: unknown; output?: unknown; version?: number; readOnly?: boolean; source?: string };
 export type CachedToolEvidence = {
+  // Encrypted conversation storage only; never add this sidecar to tool result data.
+  localPersonnelReferences?: LocalPersonnelReference[];
   requestedScope?: SemanticScope;
   execution?: ToolEvidenceResult['execution'];
   scope?: ToolEvidenceResult['scope'];

@@ -8,7 +8,8 @@ import { runAtomicSqlQuestion } from '../semantic/atomic-sql-agent.js';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
-import { createPrivacyGateway } from '../../privacy/privacy-gateway.js';
+import { personnelIdPattern, type LocalPersonnel } from '../semantic/local-personnel-identity.js';
+import { createPrivacyGateway, type PrivacyGateway } from '../../privacy/privacy-gateway.js';
 import type { PrivacyPolicyConfig } from '../../privacy/privacy-policies.js';
 import {
   createAgentToolRegistry,
@@ -103,7 +104,7 @@ function cachedToolResults(evidence: CachedToolEvidence[], principal: AuthPrinci
   }));
 }
 
-function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
+function cacheableToolEvidence(results: ToolResult[], privacy: PrivacyGateway): CachedToolEvidence[] {
   const latest: CachedToolEvidence[] = [];
   for (const entry of results) {
     if (
@@ -133,7 +134,11 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
     } catch {
       continue;
     }
+    const localPersonnelReferences = entry.name === 'sql_analytics' && entry.scope &&
+      entry.execution?.evidence.authorization === 'authorized'
+      ? privacy.exportPersonnelReferences({ input, data, requestedScope: entry.requestedScope }) : [];
     latest.push({
+      ...(localPersonnelReferences.length ? { localPersonnelReferences } : {}),
       ...(entry.scope ? { scope: entry.scope } : {}),
       ...(entry.requestedScope ? { requestedScope: entry.requestedScope } : {}),
       ...(entry.execution ? { execution: entry.execution } : {}),
@@ -149,6 +154,46 @@ function cacheableToolEvidence(results: ToolResult[]): CachedToolEvidence[] {
     });
   }
   return latest.slice(-4);
+}
+
+export function rehydratePersonnelEvidence(evidence: CachedToolEvidence[], principal: AuthPrincipal,
+  privacy: PrivacyGateway, directory: readonly LocalPersonnel[]): CachedToolEvidence[] {
+  const namesById = new Map(directory.map(person => [person.id, person.name]));
+  return evidence.flatMap(item => {
+    const references = item.localPersonnelReferences;
+    if (!references?.length) {
+      const data = item.data as { rows?: Array<{ personnel_ref?: unknown }> } | null;
+      if (item.toolId === 'sql_analytics' && Array.isArray(data?.rows) &&
+          data.rows.some(row => typeof row?.personnel_ref === 'string' && row.personnel_ref.startsWith('⟦VALUE:'))) return [];
+      return [item];
+    }
+    const capturedAt = Date.parse(item.capturedAt);
+    if (principal.authMethod !== 'jwt' || item.toolId !== 'sql_analytics' || item.classification !== 'AGGREGATE' ||
+        item.scope?.tenantId !== principal.tenantId || item.scope?.userId !== principal.userId ||
+        item.execution?.status !== 'completed' || item.execution.evidence.authorization !== 'authorized' ||
+        item.execution.evidence.completeness === 'incomplete' || !Number.isFinite(capturedAt) ||
+        capturedAt > Date.now() + 60_000 || Date.now() - capturedAt > 30 * 60_000 || references.length > 100)
+      return [];
+    const mappings = new Map<string, string>();
+    const present = new Set((JSON.stringify({ input: item.input, data: item.data, requestedScope: item.requestedScope }) ?? '').match(/⟦VALUE:STRING:[^⟧]+⟧/g) ?? []);
+    for (const { reference, id } of references) {
+      if (!/^⟦VALUE:STRING:[0-9a-f-]{36}⟧$/i.test(reference) || !personnelIdPattern.test(id) || mappings.has(reference) || !present.has(reference)) return [];
+      const name = namesById.get(id);
+      if (!name) return [];
+      const token = privacy.protectIdentity(name, id);
+      if (!privacy.getPersonnelReference(token)) return [];
+      mappings.set(reference, token);
+    }
+    // Replace only in the scoped decrypted cache. Fresh tokens are unavailable
+    // to user-supplied old messages or arbitrary copied references.
+    const refresh = <T>(value: T): T => value === undefined ? value : JSON.parse(
+      JSON.stringify(value).replace(/⟦VALUE:STRING:[^⟧]+⟧/g, token => mappings.get(token) ?? token),
+    ) as T;
+    const { localPersonnelReferences: _local, ...rest } = item;
+    const hydrated = { ...rest, input: refresh(item.input), data: refresh(item.data),
+      requestedScope: refresh(item.requestedScope) };
+    return [{ ...hydrated, localPersonnelReferences: privacy.exportPersonnelReferences(hydrated) }];
+  });
 }
 
 const GraphState = Annotation.Root({
@@ -407,7 +452,7 @@ export function createLangGraphOrchestrator(deps: {
         invocationId: randomUUID(), previousSelection: state.previousSelection,
         maxContextChars: state.runtime.answer.maxContextChars ?? 16_000, catalog: state.catalog,
         backendTools: state.backendTools, progress: state.progress,
-        audit: deps.onToolAudit, restore: (value, schema) => privacy.restoreForTool(value, schema),
+        audit: deps.onToolAudit, restore: (value, schema) => privacy.restoreForTool(value, schema, pendingToolCall.id === 'sql_analytics'),
         runSqlAnalytics: deps.atomicSqlAnalytics?.isReady ? (task) => runAtomicSqlQuestion({
           service: deps.atomicSqlAnalytics!, question: task, originalRequest: state.message, history: state.history,
           runtime: state.runtime.planner, requestId: state.requestId, signal: state.signal, privacy,
@@ -432,7 +477,11 @@ export function createLangGraphOrchestrator(deps: {
         durationMs: Math.round(performance.now() - startedAt), errorCode: code });
       const unsupportedSql = selection.id === "sql_analytics" && code === "SQL_CAPABILITY_UNAVAILABLE";
       const exhaustedSql = selection.id === "sql_analytics" && code === "SQL_ANALYTICS_FAILED";
-      const rejectedPlan = selection.id === "sql_analytics" && code === "SQL_SEMANTIC_PLAN_INVALID";
+      const rejectedPlan = selection.id === "sql_analytics" && [
+        "SQL_SEMANTIC_PLAN_INVALID", "SQL_SEMANTIC_IDENTITY_PLAN_REQUIRED",
+        "SQL_SEMANTIC_IDENTITY_REFERENCE_REQUIRED", "SQL_SEMANTIC_IDENTITY_REFERENCE_INVALID",
+        "SQL_SEMANTIC_IDENTITY_AMBIGUOUS", "SQL_SEMANTIC_IDENTITY_ENRICHMENT_FAILED",
+      ].includes(code);
       if (!failure?.recoverable && !exhaustedSql && !unsupportedSql && !rejectedPlan) throw error;
       return {
         llmCalls: state.llmCalls + takeSqlGenerationCalls(state.requestId),
@@ -476,7 +525,7 @@ export function createLangGraphOrchestrator(deps: {
     }
     const toolResults = [...state.toolResults, { ...result.result,
       ...(state.plan?.scopeResolution ? { requestedScope: state.plan.scopeResolution } : {}) }];
-    const toolEvidence = cacheableToolEvidence(toolResults);
+    const toolEvidence = cacheableToolEvidence(toolResults, privacy);
     const nextSelections = state.pendingSelections.slice(1);
     const doc = result.result.kind === 'documents' ? result.result.result as any : undefined;
     const noDocHits = result.result.name === 'documentSearch' && !doc?.hits?.length;
@@ -605,6 +654,16 @@ export function createLangGraphOrchestrator(deps: {
       const llmBudget = { used: 0 };
       privacy.setRequestId(requestId);
       try {
+        // Protect identities before even the first router invocation. The bounded
+        // directory is local, authorized by the existing tenant/JWT gate, and
+        // discarded with the request's privacy state.
+        const directory = activeCapabilities.sqlAnalytics && deps.atomicSqlAnalytics?.isReady &&
+          deps.atomicSqlAnalytics.canUsePersonnelIdentity?.(deps.principal)
+          ? await deps.atomicSqlAnalytics.readPersonnelDirectory(deps.principal) : [];
+        privacy.registerPersonnelNames(directory.map(person => person.name));
+        privacy.setDestination(deps.runtime.router);
+        const safeToolEvidence = rehydratePersonnelEvidence(input.toolEvidence ?? [], deps.principal, privacy, directory);
+        if (input.signal.aborted) throw new Error('SQL_QUERY_CANCELLED');
         const state = await graph.invoke({
           message: input.message,
           history: input.history,
@@ -623,7 +682,7 @@ export function createLangGraphOrchestrator(deps: {
           plan: undefined,
           pendingToolCall: input.pendingToolCall ?? null,
           recoveryContext: undefined,
-          toolEvidence: input.toolEvidence ?? [],
+          toolEvidence: safeToolEvidence,
           toolResults: [],
           toolsCalled: [],
           sourceLimitations: [],

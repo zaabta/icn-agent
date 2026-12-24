@@ -133,6 +133,29 @@ export async function validateAtomicSql(
   const root = parsed.stmts[0]?.stmt;
   if (!record(root) || Object.keys(root).length !== 1 || !root.SelectStmt) fail('SQL_SELECT_REQUIRED');
 
+  if (identity?.include && identity.ids.length) {
+    const select = root.SelectStmt;
+    const where = oneNode(select.whereClause);
+    const args = where?.[0] === 'BoolExpr' && where[1].boolop === 'OR_EXPR' ? where[1].args : [];
+    const indices: number[] = [];
+    if (identity.source !== 'public.personnel' || identity.column !== 'public.personnel.id' ||
+        select.fromClause?.length !== 1 || select.fromClause[0]?.RangeVar?.schemaname !== 'public' ||
+        select.fromClause[0]?.RangeVar?.relname !== 'personnel' || select.withClause || select.groupClause ||
+        !Array.isArray(args) || args.length !== identity.ids.length) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
+    for (const arg of args) {
+      const expr = oneNode(arg);
+      if (expr?.[0] !== 'A_Expr' || operatorName(expr[1]) !== '=' || !expr[1].lexpr?.ColumnRef ||
+          !expr[1].rexpr?.ParamRef) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
+      const fields = expr[1].lexpr.ColumnRef.fields;
+      const alias = select.fromClause[0].RangeVar.alias?.aliasname ?? 'personnel';
+      if (fields?.length !== 2 || fields[0]?.String?.sval !== alias || fields[1]?.String?.sval !== 'id') fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
+      indices.push(expr[1].rexpr.ParamRef.number);
+    }
+    if (new Set(indices).size !== identity.ids.length || parameters.length !== identity.ids.length ||
+        indices.some(index => !identity.ids.includes(parameters[index - 1] ?? '')) ||
+        new Set(indices.map(index => parameters[index - 1])).size !== identity.ids.length) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
+  }
+
   const verifiedJoins = new Map(relationships.map((rule) => [rule.columns, rule]));
   const usedParams = new Set<number>();
   const parameterOccurrences = new Map<number, number>();
@@ -546,6 +569,10 @@ export async function validateAtomicSql(
     const node = oneNode(value);
     if (node?.[0] === 'BoolExpr' && node[1].boolop === 'AND_EXPR' && Array.isArray(node[1].args))
       return node[1].args.some((arg: unknown) => hasForbiddenProtectedFilter(arg, scope, authorized));
+    if (node?.[0] === 'BoolExpr' && node[1].boolop === 'OR_EXPR' && authorized?.include &&
+        authorized.source === 'public.personnel' && authorized.ids.length > 1 && Array.isArray(node[1].args))
+      return node[1].args.some((arg: unknown) => !expressionHasProtectedOrigin(arg, scope) ||
+        hasForbiddenProtectedFilter(arg, scope, authorized));
     if (node?.[0] === 'A_Expr' && operatorName(node[1]) === '=' && authorized) {
       const parameter = (part: unknown): number | undefined => {
         const current = oneNode(part);

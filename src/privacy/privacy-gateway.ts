@@ -25,6 +25,11 @@ type Schema = {
   ['x-sensitivity']?: string;
 };
 type ModelRunnable<T> = { invoke(input: unknown, options?: unknown): Promise<T> };
+export type LocalPersonnelReference = { reference: string; id: string };
+const identityReferencePattern = /⟦VALUE:STRING:[0-9a-f-]{36}⟧/g;
+const foldIdentityWord = (value: string) => value.toLowerCase().replace(/ı/g, 'i').normalize('NFD').replace(/\p{M}/gu, '');
+const wordsOfIdentity = (value: string) => [...value.matchAll(/[\p{L}\p{M}]+(?:[-][\p{L}\p{M}]+)*/gu)];
+
 
 function personMentions(value: string) {
   let normalized = '';
@@ -79,6 +84,12 @@ export function createPrivacyGateway(
     scannedEntries: number;
   }>();
   const referencesByValue = new Map<string, string>();
+  // This request-only vault never places a database ID in a model reference.
+  // Distinct employees with the same display name must have distinct tokens.
+  const personnelReferences = new Map<string, { name: string; id?: string }>();
+  const personnelReferenceByKey = new Map<string, string>();
+  const personnelNames = new Map<string, Set<string>>();
+  let maxPersonnelNameWords = 0;
   const protocolValues = new Set<string>();
   const approvedSchemaKeys = new Set<string>();
   const numericPlaceholders = new Set<string>();
@@ -201,15 +212,15 @@ export function createPrivacyGateway(
         return Boolean(state?.mappings.has(value) || [...(state?.references.values() ?? [])].includes(value));
       }),
     );
-  const removeUnresolvedReferences = (value: unknown): unknown => {
+  const removeUnresolvedReferences = (value: unknown, preserveIdentities = false): unknown => {
     if (typeof value === 'string')
-      return value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/g, '[REDACTED]');
-    if (Array.isArray(value)) return value.map(removeUnresolvedReferences);
+      return value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/g, reference => preserveIdentities && personnelReferences.has(reference) ? reference : '[REDACTED]');
+    if (Array.isArray(value)) return value.map(item => removeUnresolvedReferences(item, preserveIdentities));
     if (value && typeof value === 'object')
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [removeUnresolvedReferences(key) as string, removeUnresolvedReferences(item)]));
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [removeUnresolvedReferences(key, preserveIdentities) as string, removeUnresolvedReferences(item, preserveIdentities)]));
     return value;
   };
-  const restoreFrom = (value: unknown, purposes: string[]) => {
+  const restoreFrom = (value: unknown, purposes: string[], preserveIdentities = false) => {
     const startedAt = performance.now();
     try {
     const sourceText = JSON.stringify(value);
@@ -219,9 +230,10 @@ export function createPrivacyGateway(
       ),
     );
     for (const [reference, original] of typedReferences) mappings.set(reference, original);
+    if (preserveIdentities) for (const reference of personnelReferences.keys()) mappings.delete(reference);
     const restoredValues = restore(value, mappings);
     const restoredText = JSON.stringify(restoredValues);
-    const remainingReferences = restoredText?.match(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/gi) ?? [];
+    const remainingReferences = (restoredText?.match(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧|\[FR_[^\]]+\]/gi) ?? []).filter(reference => !preserveIdentities || !personnelReferences.has(reference));
     if (remainingReferences.length) {
       const requestReferences = new Set([
         ...typedReferences.keys(),
@@ -233,7 +245,7 @@ export function createPrivacyGateway(
       metrics.unresolvedRequestReferenceCount += unresolvedRequestReferences.length;
       if (unresolvedRequestReferences.length) throw new Error('INVALID_PRIVACY_REFERENCE');
     }
-    const restored = removeUnresolvedReferences(restoredValues);
+    const restored = removeUnresolvedReferences(restoredValues, preserveIdentities);
     const cleanedText = JSON.stringify(restored);
     if (sourceText !== cleanedText) metrics.restoredValueCount++;
     return restored;
@@ -344,6 +356,22 @@ export function createPrivacyGateway(
     const masked = safelyRedact(value, maskTextVault);
     return normalizeReferences(masked, addVault('prompt', maskTextVault)) as string;
   };
+  const identityAllowed = (name: string) => {
+    const providerTrust = trust();
+    let redacted = false;
+    for (const context of [{ source: 'registered-tool', fieldPath: 'rows.identity' }, { source: 'prompt' }]) {
+      const decision = resolvePrivacyDecision(PRIVACY_CLASSIFICATION.PERSONAL,
+        { ...context, providerTrust, tenantId }, policyConfig.rules, name);
+      if (decision.action === PRIVACY_ACTION.BLOCK) blockRequest();
+      if (decision.action === PRIVACY_ACTION.REDACT) redacted = true;
+    }
+    return !redacted && policyConfig.maskingEnabled !== false;
+  };
+  const redactIdentity = () => {
+    metrics.redactedValueCount++;
+    return '[REDACTED]';
+  };
+
   return {
     setRequestId(requestId: string) {
       metrics.requestId = requestId;
@@ -380,28 +408,96 @@ export function createPrivacyGateway(
           classification(context.classification ?? context.documentClassification) !==
             PRIVACY_CLASSIFICATION.UNKNOWN,
       }),
-    protectIdentity(value: string): string {
-      if (!value) return value;
-      const trustCategory = trust();
-      const decision = resolvePrivacyDecision(PRIVACY_CLASSIFICATION.PERSONAL,
-        { source: 'registered-tool', fieldPath: 'rows.identity', providerTrust: trustCategory, tenantId },
-        policyConfig.rules, value);
-      if (decision.action === PRIVACY_ACTION.BLOCK) blockRequest();
-      if (decision.action === PRIVACY_ACTION.REDACT || policyConfig.maskingEnabled === false) {
-        metrics.redactedValueCount++;
-        return '[REDACTED]';
+    registerPersonnelNames(names: readonly string[]) {
+      for (const name of names) {
+        const words = wordsOfIdentity(name).map(word => foldIdentityWord(word[0]));
+        if (!words.length) continue;
+        const entries = personnelNames.get(words[0]!) ?? new Set<string>();
+        entries.add(words.join(' '));
+        personnelNames.set(words[0]!, entries);
+        maxPersonnelNameWords = Math.max(maxPersonnelNameWords, words.length);
       }
-      const vault = createVault({ preset: 'llm', enable: ['high_entropy'], allow: allowlist(), terms: [...terms, value] });
-      return normalizeReferences(safelyRedact(value, vault), addVault('evidence', vault)) as string;
+    },
+    protectIdentity(value: string, personnelId?: string): string {
+      if (!value) return value;
+      const known = personnelReferences.get(value);
+      if (known) return identityAllowed(known.name) ? value : redactIdentity();
+      if (value === '[REDACTED]' || value === '[REDACTED_SECRET]') return value;
+      if (!identityAllowed(value)) return redactIdentity();
+      if (scan(value, { preset: 'llm', enable: ['high_entropy'] }).some(finding => finding.risk === 'critical'))
+        return redactIdentity();
+      const key = personnelId ? `id:${personnelId}` : `name:${foldIdentityWord(value).replace(/\s+/g, ' ').trim()}`;
+      const prior = personnelReferenceByKey.get(key);
+      if (prior) return prior;
+      const reference = `⟦VALUE:STRING:${randomUUID()}⟧`;
+      personnelReferences.set(reference, { name: value, id: personnelId });
+      personnelReferenceByKey.set(key, reference);
+      typedReferences.set(reference, value);
+      allowlistCache = undefined;
+      metrics.maskedValueCount++;
+      return reference;
+    },
+    getPersonnelReference(reference: string) {
+      const entry = personnelReferences.get(reference);
+      return entry && identityAllowed(entry.name) ? { ...entry } : undefined;
+    },
+    bindPersonnelReference(reference: string, id: string) {
+      const entry = personnelReferences.get(reference);
+      if (!entry || !identityAllowed(entry.name) || (entry.id && entry.id !== id))
+        throw new Error('PRIVACY_IDENTITY_PROTECTION_FAILED');
+      entry.id = id;
+      personnelReferenceByKey.set(`id:${id}`, reference);
+    },
+    exportPersonnelReferences(value: unknown): LocalPersonnelReference[] {
+      const present = new Set((JSON.stringify(value) ?? '').match(identityReferencePattern) ?? []);
+      return [...present].flatMap(reference => {
+        const id = personnelReferences.get(reference)?.id;
+        return id ? [{ reference, id }] : [];
+      }).slice(0, 100);
     },
     protectIdentityText(value: string): string {
-      let result = value;
-      for (const mention of personMentions(value).sort((a, b) => value.lastIndexOf(b) - value.lastIndexOf(a))) {
-        const reference = this.protectIdentity(mention);
-        if (reference === mention) throw new Error('PRIVACY_IDENTITY_PROTECTION_FAILED');
-        result = result.replaceAll(mention, reference);
-      }
-      return result;
+      // Match known names with Unicode word boundaries and folded spelling before
+      // the heuristic detector. This also covers names outside its dictionaries.
+      const protectPart = (part: string) => {
+        const tokens = wordsOfIdentity(part);
+        const matches: Array<{ start: number; end: number }> = [];
+        for (let index = 0; index < tokens.length; index++) {
+          const first = tokens[index]!;
+          const candidates = personnelNames.get(foldIdentityWord(first[0]));
+          if (!candidates) continue;
+          let longest = 0;
+          let phrase = '';
+          for (let size = 1; size <= maxPersonnelNameWords && index + size <= tokens.length; size++) {
+            const token = tokens[index + size - 1]!;
+            const previous = tokens[index + size - 2];
+            if (size > 1 && !/^[\s.'’]+$/u.test(part.slice(previous!.index! + previous![0].length, token.index))) break;
+            phrase += (size > 1 ? ' ' : '') + foldIdentityWord(token[0]);
+            if (candidates.has(phrase)) longest = size;
+          }
+          if (!longest) continue;
+          const last = tokens[index + longest - 1]!;
+          matches.push({ start: first.index!, end: last.index! + last[0].length });
+          index += longest - 1;
+        }
+        let result = part;
+        for (const { start, end } of matches.reverse())
+          result = result.slice(0, start) + this.protectIdentity(part.slice(start, end)) + result.slice(end);
+        // Retain heuristic protection for names not in the authorized directory.
+        // Run the detector only on non-reference segments.
+        result = result.split(/(⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧)/g).map(segment => {
+          if (segment.startsWith('⟦VALUE:')) return segment;
+          for (const mention of personMentions(segment).sort((a, b) => b.length - a.length)) {
+            const reference = this.protectIdentity(mention);
+            if (reference === mention) throw new Error('PRIVACY_IDENTITY_PROTECTION_FAILED');
+            segment = segment.replaceAll(mention, reference);
+          }
+          return segment;
+        }).join('');
+        return result;
+      };
+      // Never apply name detection inside opaque reference syntax.
+      return value.split(/(⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]*⟧)/g).map(part =>
+        part.startsWith('⟦VALUE:') ? part : protectPart(part)).join('');
     },
     // Local computation is independent of reversible masking and tenant presence.
     // Existing evidence authorization and effective privacy restrictions still apply.
@@ -507,7 +603,7 @@ export function createPrivacyGateway(
           classified,
           fieldContext,
           policyConfig.rules,
-          typeof item === 'string' ? item : undefined,
+          typeof item === 'string' ? personnelReferences.get(item)?.name ?? item : undefined,
         );
         const action = decision.action;
         metrics.providerTrust = fieldContext.providerTrust;
@@ -525,7 +621,10 @@ export function createPrivacyGateway(
           metrics.redactedValueCount++;
           return '[REDACTED]';
         }
-        if (typeof item === 'string' && isKnownMaskedReference(item)) return item;
+        if (typeof item === 'string' && isKnownMaskedReference(item)) {
+          const personnel = personnelReferences.get(item);
+          return personnel && !identityAllowed(personnel.name) ? redactIdentity() : item;
+        }
         if (action === PRIVACY_ACTION.ALLOW) {
           if (typeof item !== 'object' || item === null) return item;
         }
@@ -611,6 +710,7 @@ export function createPrivacyGateway(
       trustedMetadata?: { schema: string; capabilities: string; metricUnits: string; businessContext: string },
     ): Promise<T> {
       const privacyStartedAt = performance.now();
+      destination = snapshot;
       const providerTrust = resolveProviderTrust(snapshot.provider, modelEndpoint(snapshot.provider, snapshot.ollamaUrl));
       metrics.providerTrust = providerTrust;
       const decision = resolvePrivacyDecision(
@@ -652,6 +752,8 @@ export function createPrivacyGateway(
         return result;
       };
       const protectReferences = (value: string) => value.replace(/⟦VALUE:(?:STRING|NUMBER|DATE):[^⟧]+⟧/g, (reference) => {
+        const personnel = personnelReferences.get(reference);
+        if (personnel && !identityAllowed(personnel.name)) return redactIdentity();
         if (!isKnownMaskedReference(reference)) return reference;
         let marker = referenceMarkers.get(reference);
         if (!marker) {
@@ -665,8 +767,7 @@ export function createPrivacyGateway(
       });
       const prepare = (value: unknown): unknown => {
         if (typeof value === 'string') {
-          const identityProtected = this.protectIdentityText(value);
-          const metadataProtected = preserveTrustedMetadata(identityProtected);
+          const metadataProtected = this.protectIdentityText(preserveTrustedMetadata(value));
           const textDecision = resolvePrivacyDecision(
             PRIVACY_CLASSIFICATION.INTERNAL,
             {
@@ -713,7 +814,7 @@ export function createPrivacyGateway(
         if (value && typeof value === 'object')
           return Object.assign(
             Object.create(Object.getPrototypeOf(value)),
-            ...Object.entries(value).map(([key, item]) => ({ [key]: prepare(item) })),
+            ...Object.entries(value).map(([key, item]) => ({ [protectReferences(this.protectIdentityText(key))]: prepare(item) })),
           );
         return value;
       };
@@ -757,7 +858,7 @@ export function createPrivacyGateway(
       };
       return restoreMarkers(response) as T;
     },
-    restoreForTool(value: unknown, schema?: unknown): unknown {
+    restoreForTool(value: unknown, schema?: unknown, preservePersonnelReferences = false): unknown {
       const mappings = new Map(
         ['planner', 'evidence', 'prompt'].flatMap((purpose) =>
           [...(vaults.get(purpose) ?? [])].flatMap((vault) => [...(vaultState.get(vault)?.mappings ?? [])]),
@@ -782,7 +883,7 @@ export function createPrivacyGateway(
         }
         return item;
       };
-      return restoreFrom(restoreTypes(value, schema as Schema), ['planner', 'evidence', 'prompt']);
+      return restoreFrom(restoreTypes(value, schema as Schema), ['planner', 'evidence', 'prompt'], preservePersonnelReferences);
     },
     restoreForAnswer<T>(value: T): T {
       if (policyConfig.unmaskingEnabled === false) return removeUnresolvedReferences(value) as T;
@@ -802,6 +903,10 @@ export function createPrivacyGateway(
       numericPlaceholders.clear();
       typedReferences.clear();
       referencesByValue.clear();
+      personnelReferences.clear();
+      personnelReferenceByKey.clear();
+      personnelNames.clear();
+      maxPersonnelNameWords = 0;
       vaultState = new WeakMap();
       maskTextVault = undefined;
       allowlistCache = undefined;

@@ -21,6 +21,7 @@ import { createLangGraphOrchestrator } from './graph/langgraph-orchestrator.js';
 import type { PendingToolCall } from './graph/langgraph-orchestrator.js';
 import type { CachedToolEvidence } from './tools/tool-registry.js';
 import { AgentAnswerVote, type Prisma } from '@prisma/client';
+import { personnelIdPattern } from './semantic/local-personnel-identity.js';
 import { loadPrivacyPolicyConfig } from '../privacy/privacy-policies.js';
 import { AtomicSqlAnalyticsService } from './semantic/atomic-sql-analytics.service.js';
 import { LLM_ROLE } from '../llm-admin/llm-admin.constants.js';
@@ -471,6 +472,9 @@ export class AgentService implements OnModuleDestroy {
   }
 
   private async resolvePersonnelTurn(principal: AuthPrincipal, conversationId: string | undefined, message: string) {
+    // The generic path enforces the shared privacy pipeline and persists entity
+    // evidence. Never dispatch a legacy name-bearing shortcut when it is enabled.
+    if (process.env.ICN_SEMANTIC_PLAN_ENABLED === 'true') return undefined;
     const key = this.personnelKey(principal, conversationId);
     if (conversationId) {
       const latest = await this.prisma.message.findFirst({
@@ -481,7 +485,11 @@ export class AgentService implements OnModuleDestroy {
       this.personnelTurns.remember(key, latest?.role === 'assistant' && latest.status === 'completed'
         ? pendingPersonnelMessage(latest.structuredSelection) : undefined);
     }
-    return this.personnelTurns.take(key, message);
+    const intent = this.personnelTurns.take(key, message);
+    if (!intent) return undefined;
+    const policy = await loadPrivacyPolicyConfig(this.prisma, principal.tenantId);
+    return policy.rules.some(rule => rule.enabled) || policy.sensitiveTerms.length ||
+        policy.maskingEnabled === false || policy.unmaskingEnabled === false ? undefined : intent;
   }
 
   private async localPersonnel(
@@ -957,7 +965,25 @@ export class AgentService implements OnModuleDestroy {
         typeof metadata.reason === 'string';
       // Never promote legacy or malformed SQL cache entries to authorized evidence.
       if (semanticTool && (!validScope || !validExecution)) return [];
+      const refs = evidence.localPersonnelReferences;
+      if (refs !== undefined && (!semanticTool || !validScope || !validExecution || !Array.isArray(refs) ||
+          refs.length > 100 || refs.some(ref => !ref || typeof ref.reference !== 'string' ||
+            !/^⟦VALUE:STRING:[0-9a-f-]{36}⟧$/i.test(ref.reference) ||
+            typeof ref.id !== 'string' || !personnelIdPattern.test(ref.id)) ||
+          new Set(refs.map(ref => ref.reference)).size !== refs.length)) return [];
+      const prior = evidence.requestedScope as CachedToolEvidence['requestedScope'];
+      const stringArray = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 24 &&
+        v.every(item => typeof item === 'string' && item.length <= 100);
+      const requestedScope = prior && ['new', 'inherit', 'change'].includes(prior.relation) &&
+        Array.isArray(prior.constraints) && prior.constraints.length <= 24 &&
+        prior.constraints.every(c => c && typeof c.dimension === 'string' && c.dimension.length <= 100 &&
+          typeof c.value === 'string' && c.value.length <= 500) &&
+        stringArray(prior.removedDimensions) && (prior.changedDimensions === undefined || stringArray(prior.changedDimensions))
+        ? { relation: prior.relation, constraints: prior.constraints.map(c => ({ dimension: c.dimension, value: c.value })),
+          removedDimensions: prior.removedDimensions, ...(prior.changedDimensions ? { changedDimensions: prior.changedDimensions } : {}) } : undefined;
       return [{
+        ...(refs?.length ? { localPersonnelReferences: refs.map(ref => ({ reference: ref.reference, id: ref.id })) } : {}),
+        ...(requestedScope ? { requestedScope } : {}),
         ...(validScope && scope ? { scope: { tenantId: scope.tenantId, userId: scope.userId } } : {}),
         ...(validScope && validExecution ? { execution } : {}),
         toolId: evidence.toolId,
