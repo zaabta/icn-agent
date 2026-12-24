@@ -53,6 +53,12 @@ export const ATOMIC_SQL_SCHEMA: SqlSchema = {
   ].map(([name,type,classification,selectable]) => [name,{type,classification,selectable}])) },
 };
 
+// Organization label systems are separate populations; never union or substitute them.
+export const FM_ORGANIZATION_FIELDS = {
+  monthly: { department: 'public.fm_monthly_records.department_name', division: 'public.fm_monthly_records.division_name' },
+  master: { department: 'public.fm_monthly_records.master_department_name', division: 'public.fm_monthly_records.master_division_name' },
+} as const;
+
 // Business-owned units for the model's query review and generation context.
 export const ATOMIC_METRIC_UNITS: Readonly<Record<string, string>> = Object.freeze({
   ...Object.fromEntries(['manhour', 'overtime_manhour', 'total_manhour'].map(name => [`report_assistant.reports.${name}`, 'person_hour'])),
@@ -64,7 +70,7 @@ export const ATOMIC_METRIC_UNITS: Readonly<Record<string, string>> = Object.free
 export const ATOMIC_SQL_BUSINESS_CONTEXT = `
 Verified business metadata for interpreting the authorized data (it does not grant access):
 
-Fazla Mesai — public.fm_monthly_records contains processed monthly overtime records. total_fm_hours is recorded overtime hours; fm_limit_hours is the corresponding overtime limit; excess_fm_hours is the amount recorded beyond that limit. year and month identify the calendar month. These measures answer different questions and must not be substituted for one another. Department, division, and company columns are stored labels; no relationship to Daily Reports or public.departments is verified.
+Fazla Mesai — public.fm_monthly_records contains processed monthly overtime records. total_fm_hours is recorded overtime hours; fm_limit_hours is the corresponding overtime limit; excess_fm_hours is the amount recorded beyond that limit. year and month identify the calendar month. These measures answer different questions and must not be substituted for one another. Department, division, and company columns are stored labels; no relationship to Daily Reports or public.departments is verified. For dated monthly FM requests, department_name is the monthly project department (Proje Müdürlüğü), division_name is the monthly division (Bölüm). Use master_department_name/master_division_name only when the user explicitly asks for the master organization assignment; do not assume it represents the same population. A project department and a division with similar labels must not be combined or substituted.
 
 Personnel — public.personnel contains personnel records with current organizational labels, job title, work location, employment date, type and active status. Use these dimensions for authorized workforce aggregate queries. Current personnel labels are not historical monthly FM labels. Join FM records to personnel only through the verified relationship and preserve the requested time scope. Use parameterized filters and case-insensitive matching for textual organizational labels. Do not infer personal identities from these dimensions.
 

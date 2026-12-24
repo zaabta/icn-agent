@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { approvedPersonnelIdentityColumn, personnelIdPattern } from './local-personnel-identity.js';
+import { approvedPersonnelIdentityColumn, fold, personnelIdPattern } from './local-personnel-identity.js';
 import type { SqlSchema, SqlRelationship } from './sql-query-validator.js';
+import { FM_ORGANIZATION_FIELDS } from './atomic-sql-business-context.js';
 
 const field = z.string().min(1).max(200);
 const filter = z.object({ column: field, operator: z.enum(['=', '<>', '<', '>', '<=', '>=']), value: z.string().max(250) }).strict();
@@ -18,6 +19,11 @@ export const semanticQueryPlanSchema = z.object({
   partitionBy: z.array(field).max(7).optional(),
   withTies: z.boolean().optional(),
   identity: z.object({ column: field, reference: z.string().max(200).nullable(), references: z.array(z.string().max(200)).min(2).max(32).optional(), include: z.boolean() }).strict().optional(),
+  cohort: z.object({
+    key: field,
+    organization: z.object({ label: z.string().trim().min(1).max(250), level: z.enum(['department', 'division', 'unspecified']).default('unspecified'),
+      scope: z.enum(['monthly', 'master']).default('monthly') }).strict().optional(),
+  }).strict().optional(),
   having: z.object({ operator: z.enum(['>', '>=', '<', '<=']), value: z.string().max(250) }).strict().optional(),
 }).strict();
 export type SemanticQueryPlan = z.infer<typeof semanticQueryPlanSchema>;
@@ -25,6 +31,42 @@ export type SemanticQueryPlan = z.infer<typeof semanticQueryPlanSchema>;
 // Only representational limitations may fall back to the validated SQL path.
 export class UnsupportedSemanticPlanError extends Error {
   constructor() { super('SQL_SEMANTIC_PLAN_UNSUPPORTED'); }
+}
+
+// Resolve only the requested organization within the requested period/population.
+// The caller executes these ordinary grouped plans through the same validated,
+// read-only SQL service. Labels never leave the request-local tool.
+export async function resolveCohortOrganization(
+  plan: SemanticQueryPlan,
+  loadLabels: (column: string, filters: SemanticQueryPlan['filters']) => Promise<{ rows: Record<string, unknown>[]; rowCount: number; limitReached: boolean }>,
+): Promise<SemanticQueryPlan> {
+  if (!plan.cohort) return plan;
+  const fail = (): never => { throw new Error('SQL_SEMANTIC_PLAN_INVALID'); };
+  const orgColumns: readonly string[] = [...Object.values(FM_ORGANIZATION_FIELDS).flatMap(fields => Object.values(fields)),
+    'public.personnel.department', 'public.personnel.division'];
+  // A model must not bypass canonical resolution by supplying an organization filter.
+  if (plan.filters.some(f => orgColumns.includes(f.column))) return fail();
+  if (plan.filters.length > 15 && plan.cohort.organization) return fail();
+  const org = plan.cohort.organization;
+  if (!org) return plan;
+  if (plan.source !== 'public.fm_monthly_records' || /\[REDACTED\]|⟦VALUE:|\[FR_/i.test(org.label)) return fail();
+  const normalize = (s: string) => fold(s).replace(/\s+/g, '');
+  const name = normalize(org.label);
+  if (!name) return fail();
+  const fields = FM_ORGANIZATION_FIELDS[org.scope];
+  const columns = org.level === 'unspecified' ? Object.values(fields) : [fields[org.level]];
+  const matches = (await Promise.all(columns.map(async column => {
+    const result = await loadLabels(column, plan.filters);
+    if (result.limitReached !== false || result.rowCount !== result.rows.length) return fail();
+    const alias = 'dimension_1_' + column.split('.').at(-1);
+    return result.rows.flatMap(row => {
+      const label = row[alias];
+      return typeof label === 'string' && normalize(label) === name ? [{ column, label }] : [];
+    });
+  }))).flat();
+  if (matches.length !== 1) return fail();
+  const match = matches[0]!;
+  return { ...plan, cohort: { key: plan.cohort.key }, filters: [...plan.filters, { column: match.column, operator: '=', value: match.label }] };
 }
 
 // Compile only the supported aggregate subset. All SQL still passes the existing AST validator.
@@ -103,7 +145,7 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
     if (measure.column !== null || plan.source !== 'public.personnel' ||
         (!plan.identity?.reference && !plan.identity?.references?.length) || (plan.identity.include && !plan.identity.references?.length) || !dimensions.length ||
         dimensions.some(d => d.rel !== plan.source) || new Set(plan.dimensions).size !== dimensions.length ||
-        plan.top !== null || plan.periodComparison || plan.having || partitions.length || plan.direction || plan.withTies)
+        plan.top !== null || plan.periodComparison || plan.cohort || plan.having || partitions.length || plan.direction || plan.withTies)
       return fail();
     return {
       sql: `SELECT ${plan.identity.references?.length ? identitySql + ' AS ' + ident('personnel_ref') + ', ' : ''}${dimensions.map((d, i) => `${d.sql} AS ${ident(labels[i]!)}`).join(', ')} FROM ${relation(plan.source)} AS s0 WHERE ${predicates.join(' AND ')} LIMIT ${maxRows}`,
@@ -113,6 +155,22 @@ export function compileSemanticQueryPlan(plan: SemanticQueryPlan, schema: SqlSch
   const m = measure.column === null ? null : resolve(measure.column);
   if (measure.operation === 'count' ? m !== null : !m || m.rel !== plan.source || !['integer', 'numeric', 'number'].includes(m.type)) throw new UnsupportedSemanticPlanError();
   const aggregate = measure.operation === 'count' ? 'COUNT(*)' : `${measure.operation.toUpperCase()}(${m!.sql})`;
+  if (plan.cohort) {
+    // Aggregate once per protected personnel key; only the count leaves the CTE.
+    if (plan.cohort.organization || plan.identity || dimensions.length || plan.top !== null || plan.periodComparison ||
+        partitions.length || plan.direction || plan.withTies || !plan.having || !m ||
+        plan.filters.some(f => f.column === measure.column) ||
+        !approvedPersonnelIdentityColumn(plan.source, plan.cohort.key, false, schema, relationships) ||
+        !/^[-+]?\d+(?:\.\d+)?$/.test(plan.having.value)) return fail();
+    const key = 's0.' + ident(plan.cohort.key.split('.').at(-1)!);
+    predicates.push(key + ' IS NOT NULL');
+    parameters.push(plan.having.value);
+    const threshold = parameters.length;
+    parameters.push('0');
+    // Empty scope or all-NULL measures return no row, not a misleading zero.
+    const sql = `WITH cohort_values AS (SELECT ${key} AS cohort_key, ${aggregate} AS cohort_value FROM ${relation(plan.source)} AS s0 ${joins.join(' ')} WHERE ${predicates.join(' AND ')} GROUP BY ${key}) SELECT COUNT(*) FILTER (WHERE cohort_value ${plan.having.operator} $${threshold}::numeric) AS personnel_count FROM cohort_values WHERE cohort_value IS NOT NULL HAVING COUNT(*) > $${parameters.length}::integer LIMIT ${maxRows}`;
+    return { sql, parameters };
+  }
   if (plan.periodComparison) {
     if (plan.identity?.include || plan.top !== null || plan.having || partitions.length || plan.direction || plan.withTies) throw new UnsupportedSemanticPlanError();
     const comparison = plan.periodComparison;
