@@ -6,6 +6,22 @@ export function presentationFor(request: string, field?: string): Presentation {
 }
 const words: Record<string, string> = { department: 'Departman', name: 'Adı', total: 'Toplam', fm: 'Fazla Mesai', hours: 'Saat', hour: 'Saat', count: 'Sayısı', personnel: 'Personel', company: 'Şirket', year: 'Yıl', month: 'Ay', average: 'Ortalama', working: 'Çalışma', days: 'Gün', limit: 'Limit', excess: 'Aşım', status: 'Durum', date: 'Tarih', division: 'Bölüm', label: 'Adı', overtime: 'Fazla Mesai' };
 export function displayField(field: string, locale: Presentation['locale']): string {
+  const semanticLabels: Record<string, [string, string, string]> = {
+    personnel_ref: ['Personel Adı', 'Personnel Name', 'اسم الموظف'],
+    semantic_rank: ['Sıra', 'Rank', 'الترتيب'],
+    measure_value: ['Değer', 'Value', 'القيمة'],
+    row_count: ['Kayıt Sayısı', 'Record Count', 'عدد السجلات'],
+    total_fm_hours: ['Toplam Fazla Mesai (Saat)', 'Total Overtime (Hours)', 'إجمالي العمل الإضافي (ساعة)'],
+    excess_fm_hours: ['Limit Aşımı (Saat)', 'Overtime Above Limit (Hours)', 'تجاوز الحد (ساعة)'],
+    fm_limit_hours: ['Fazla Mesai Limiti (Saat)', 'Overtime Limit (Hours)', 'حد العمل الإضافي (ساعة)'],
+    first_period_value: ['İlk Dönem', 'First Period', 'الفترة الأولى'],
+    second_period_value: ['İkinci Dönem', 'Second Period', 'الفترة الثانية'],
+    difference: ['Fark', 'Difference', 'الفرق'],
+    percentage_change: ['Değişim (%)', 'Change (%)', 'التغير (%)'],
+  };
+  field = field.replace(/^dimension_\d+_/, '');
+  const label = Object.hasOwn(semanticLabels, field) ? semanticLabels[field] : undefined;
+  if (label) return label[locale === 'tr' ? 0 : locale === 'ar' ? 2 : 1];
   const tokens = field.replace(/([a-z])([A-Z])/g, '$1_$2').split(/_+/).filter(Boolean);
   if (locale === 'tr' && tokens.length > 1 && ['name','label'].includes(tokens[tokens.length-1])) tokens.pop();
   return tokens.map(t => locale === 'tr' && Object.hasOwn(words,t.toLowerCase()) ? words[t.toLowerCase()] : t.charAt(0).toUpperCase()+t.slice(1)).join(' ');
@@ -52,8 +68,21 @@ export function renderCompleteRows(input: {
       /⟪ICN_|⟦VALUE:|\[FR_|ICNCELL_/.test(String(value))))) return reject('restoration_contract');
   const line = (row: readonly unknown[]) => '| ' + row.map(escape).join(' | ') + ' |';
   const locale = input.presentation?.locale;
-  const headers = locale ? fields.map(field => displayField(field, locale)) : fields;
-  const uniqueHeaders = new Set(headers).size === headers.length ? headers : fields;
+  const headers = locale ? fields.map(field => {
+    const measure = field === 'measure_value' && typeof raw.semanticMeasureColumn === 'string' &&
+      /^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$/.test(raw.semanticMeasureColumn)
+      ? raw.semanticMeasureColumn.split('.').at(-1)! : field;
+    const label = displayField(measure, locale);
+    const aggregations: Record<string, [string, string, string]> = {
+      avg: ['Ortalama', 'Average', 'المتوسط'], min: ['En düşük', 'Minimum', 'الأدنى'],
+      max: ['En yüksek', 'Maximum', 'الأعلى'],
+    };
+    const aggregation = field === 'measure_value' && typeof raw.semanticMeasureOperation === 'string' && Object.hasOwn(aggregations, raw.semanticMeasureOperation)
+      ? aggregations[raw.semanticMeasureOperation] : undefined;
+    return aggregation ? aggregation[locale === 'tr' ? 0 : locale === 'ar' ? 2 : 1] + ' – ' + label : label;
+  }) : fields;
+  const uniqueHeaders = headers.map((header, i) => headers.indexOf(header) === headers.lastIndexOf(header) ? header :
+    `${header} (${headers.slice(0, i + 1).filter(value => value === header).length})`);
   const displayRows = locale ? restored.map((row: unknown[]) => row.map((value, i) => raw.columns.some((c: any) => c.name === fields[i] && ['number', 'integer'].includes(c.type)) ? displayNumber(value, locale) : value)) : restored;
   const answer = [line(uniqueHeaders), line(fields.map(() => '---')), ...displayRows.map(line)].join('\n');
   return answer.length <= 100_000 ? answer : reject('output_size_limit');

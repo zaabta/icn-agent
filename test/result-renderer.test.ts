@@ -28,3 +28,16 @@ test('verified scalar preserves aggregate rather than row count', () => {
   assert.equal(renderVerifiedScalar({...input,authorized:false}),undefined);
   assert.equal(renderVerifiedScalar({...input,restore:()=> '[REDACTED]'}),undefined);
 });
+
+test('renders readable semantic headers without changing result fields', () => {
+  const rows = [{ personnel_ref: 'Test Person', measure_value: '99.99', semantic_rank: 1, dimension_1_department: 'Planning' }];
+  const fields = Object.keys(rows[0]!);
+  const answer = renderCompleteRows({
+    raw: { rows, rowCount: 1, columns: fields.map(name => ({name, type: name === 'measure_value' ? 'number' : 'string'})),
+      resultScope: 'all_matching', limitReached: false, semanticMeasureColumn: 'public.fm_monthly_records.total_fm_hours' },
+    protectedResult: { rows }, fields, authorized: true, restore: v => v, presentation: {locale: 'tr'},
+  });
+  assert.match(answer!, /^\| Personel Adı \| Toplam Fazla Mesai \(Saat\) \| Sıra \| Departman \|/);
+  assert.match(answer!, /99,99/);
+  assert.deepEqual(Object.keys(rows[0]!), fields);
+});

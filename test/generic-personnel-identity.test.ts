@@ -55,9 +55,9 @@ function service(execute: (identity?: unknown) => unknown, resolution: unknown =
     authorizePersonnelIdentity: async (input: { column: string; source: string; include: boolean; name?: string; principal: { tenantId: string; userId: string } }) => {
       if (!authorized) throw new Error('SQL_SEMANTIC_IDENTITY_UNAUTHORIZED');
       if (input.source !== 'public.fm_monthly_records' || input.column !== 'public.fm_monthly_records.personnel_id') return undefined;
-      if (input.include) return Object.freeze({ ...input, outputAlias: 'personnel_ref', ids: Object.freeze([]), requestId: 'generic-identity-test' });
+      if (input.include) return Object.freeze({ ...input, tenantId: input.principal.tenantId, userId: input.principal.userId, outputAlias: 'personnel_ref', ids: Object.freeze([]), requestId: 'generic-identity-test' });
       if (resolution.status !== 'exact' || !input.name) return undefined;
-      return Object.freeze({ ...input, outputAlias: 'personnel_ref', ids: Object.freeze([personId]), requestId: 'generic-identity-test' });
+      return Object.freeze({ ...input, tenantId: input.principal.tenantId, userId: input.principal.userId, outputAlias: 'personnel_ref', ids: Object.freeze([personId]), requestId: 'generic-identity-test' });
     },
     execute: async (_sql: string, _parameters: unknown[], _signal: AbortSignal, _timeout: number, identity: unknown) => execute(identity),
   } as any;
