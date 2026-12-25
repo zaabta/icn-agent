@@ -1,3 +1,4 @@
+import './unit-network.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BackendTools } from '../src/agent/tools/backend-tools.js';
@@ -120,15 +121,15 @@ test('Atomic PER_USER validation does not change NONE, SHARED, or legacy scope i
   };
   try {
     const tools = new BackendTools(db as any);
-    const none = await (tools as any).validateDefinition({
+    const none = await tools['customTools']['validate']({
       name: 'none_tool', description: 'Read records.', connectionProfile: 'oauth', path: '/records', parameters: [],
     }, 'tenant-a');
-    const shared = await (tools as any).validateDefinition({
+    const shared = await tools['customTools']['validate']({
       name: 'shared_tool', description: 'Read records.', connectionProfile: 'oauth', path: '/records',
       parameters: [], auth: { headerName: 'X-API-Key' },
     }, 'tenant-a');
-    const legacy = (tools as any).toolAuthScope({ authSecretId: 'legacy-secret' });
-    const perUserOAuth = await (tools as any).validateDefinition(definition('oauth_tool', 'oauth'), 'tenant-a');
+    const legacy = tools['customTools']['scope']({ authSecretId: 'legacy-secret' });
+    const perUserOAuth = await tools['customTools']['validate'](definition('oauth_tool', 'oauth'), 'tenant-a');
     assert.equal(none.authScope, 'NONE');
     assert.equal(shared.authScope, 'SHARED');
     assert.equal(legacy, 'SHARED');

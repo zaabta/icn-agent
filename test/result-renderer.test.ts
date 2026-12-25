@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { renderCompleteRows, renderVerifiedScalar } from '../src/agent/semantic/result-renderer.js';
+import { renderCappedComparison, renderCompleteRows, renderVerifiedScalar } from '../src/agent/semantic/result-renderer.js';
 const fixture = () => {
   const rows = Array.from({length: 40}, (_, i) => ({ name: `D${i}`, hours: '225' }));
   return { raw: { rows, rowCount: 40, columns: [{name:'name'}, {name:'hours'}], resultScope:'all_matching', limitReached:false },
@@ -40,4 +40,21 @@ test('renders readable semantic headers without changing result fields', () => {
   assert.match(answer!, /^\| Personel Adı \| Toplam Fazla Mesai \(Saat\) \| Sıra \| Departman \|/);
   assert.match(answer!, /99,99/);
   assert.deepEqual(Object.keys(rows[0]!), fields);
+});
+
+test('capped detail cannot claim completeness, expose raw cells or override failed checks', () => {
+  const f = fixture();
+  const raw = { ...f.raw, limitReached:true, recordOutputs:{hours:'public.example.total_manhour'},
+    sqlReview:{decision:'accept'},execution:{status:'completed'},provenance:{limitReached:true,appliedLimit:40} };
+  const input = { ...f, raw, protectedResult:{rows:f.raw.rows.map(()=>({name:'[REDACTED]',hours:'10'}))} };
+  assert.equal(renderCompleteRows(input),undefined);
+  const answer = renderCappedComparison(input);
+  assert.ok(answer?.includes('More records may exist'));
+  assert.doesNotMatch(answer!, /D39|225/);
+  assert.equal(renderCappedComparison({...input,authorized:false}),undefined);
+  assert.equal(renderCappedComparison({...input,protectedResult:{rows:[]}}),undefined);
+  assert.equal(renderCappedComparison({...input,restore:()=> '⟦VALUE:STRING:unknown⟧'}),undefined);
+  for (const change of [{resultScope:'requested_top_n'}, {sqlReview:{decision:'reject'}},
+    {provenance:{appliedLimit:100,limitReached:true}}, {contextTruncated:true}, {execution:{status:'failed'}}])
+    assert.equal(renderCappedComparison({...input,raw:{...raw,...change}}),undefined);
 });

@@ -2,6 +2,7 @@ import { renderMultiEvidence } from '../semantic/multi-evidence-renderer.js';
 import { renderLocalTable } from '../semantic/local-table-gate.js';
 import {
   renderCompleteRows,
+  renderCappedComparison,
   renderVerifiedScalar,
   renderLocalScalar,
   presentationFor,
@@ -298,6 +299,27 @@ export function createAnswerProvider(deps: {
       state.principal,
       classifications,
     );
+    const entry = state.toolResults[0];
+    const record = entry?.result as { recordOutputs?: unknown; columns?: { name: string }[]; rowCount?: number } | undefined;
+    if (state.route === 'workspace' && plan.operation === 'registered_tool' && state.toolResults.length === 1 &&
+        entry?.name === 'sql_analytics' && record?.recordOutputs &&
+        entry.execution?.evidence.reason === 'possible_row_truncation') {
+      const answer = renderCappedComparison({
+        raw: record, protectedResult: prepared.promptResults[0]?.result,
+        fields: record.columns?.map(column => column.name) ?? [],
+        authorized: entry.execution.status === 'completed' && entry.execution.evidence.authorization === 'authorized' &&
+          entry.scope?.tenantId === state.principal.tenantId && entry.scope?.userId === state.principal.userId,
+        presentation: presentationFor(state.message), restore: value => deps.privacy.restoreForAnswer(value),
+      });
+      reportDiagnostic({ event: 'agent_renderer', requestId: state.requestId, mode: 'deterministic_table',
+        reason: answer ? 'possible_row_truncation' : 'protected_row_contract_failed', rows: answer ? record.rowCount : 0 });
+      reportDiagnostic({ event: 'agent_answer_completeness', requestId: state.requestId, requested: true,
+        verifiable: false, mode: 'deterministic_table' });
+      await state.progress?.('stage', { stage: 'answer_provider', status: 'completed', message: 'Response ready' });
+      return { answer: answer ?? '', evidenceReferences: [], sources: [], persistenceSources: prepared.sources,
+        citationValidation: 'no-evidence' as const, verificationStatus: 'unverified' as const,
+        outcome: answer ? 'success' as const : 'empty' as const, terminationReason: 'evidence_incomplete', llmCalls: state.llmCalls };
+    }
     // Compute only on authorized complete evidence, never on restored references.
     // The planner establishes grain; the local gate enforces the field contract.
     if (plan.localMeasure && 'fields' in plan.localMeasure) {

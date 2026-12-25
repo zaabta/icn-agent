@@ -1,3 +1,5 @@
+import './unit-network.mjs';
+import { AtomicCookieCredentialAdapter } from '../src/agent/tools/custom-tool-credential-adapters.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { UnauthorizedException } from '@nestjs/common';
@@ -7,6 +9,14 @@ import { parseAtomicSession } from '../src/agent/tools/custom-tool-credential-ad
 import { CustomToolsController } from '../src/agent/custom-tools.controller.js';
 import { decryptCredential } from '../src/llm-admin/provider-credentials.js';
 
+const customToolConnectionProfile = {
+  findUnique: async ({ where }: { where: { tenantId_id: { tenantId: string; id: string } } }) => {
+    const { tenantId, id } = where.tenantId_id;
+    return tenantId === 'tenant-a' && id === 'atomic-local'
+      ? { tenantId, id, enabled: true, authStrategy: 'ATOMIC_COOKIE_REFRESH', baseUrl: 'https://8.8.8.8/' }
+      : null;
+  },
+};
 const principal = { tenantId: 'tenant-a', userId: 'user-a', authMethod: 'jwt' as const };
 const envName = 'LLM_CREDENTIALS_ENCRYPTION_KEY';
 
@@ -24,25 +34,22 @@ test('Atomic session parser accepts Atomic JSON and refreshToken cookie contract
   }), { accessToken: 'atomic-access-token', refreshToken: 'rotated-cookie', expiresIn: 900 });
 });
 
-test('Atomic PER_USER connect encrypts both tokens before persistence', async () => {
+test('Atomic PER_USER connect encrypts both tokens before persistence', async (t) => {
   const restore = withEncryptionKey();
   let stored: any;
-  const db = {
+  const db = { customToolConnectionProfile,
     customToolConnectionCredential: {
       upsert: async ({ create }: any) => { stored = { id: 'credential-a', ...create }; return stored; },
       findUnique: async () => stored,
     },
   };
   try {
+    t.mock.method(AtomicCookieCredentialAdapter.prototype, 'login', async (_profile: unknown, email: string, password: string) => {
+      assert.equal(email, 'person@example.com');
+      assert.equal(password, 'one-time-password');
+      return { accessToken: 'atomic-access-token', refreshToken: 'rotated-cookie', expiresIn: 900 };
+    });
     const tools = new BackendTools(db as any);
-    (tools as any).atomicUserAuthProfile = async () => ({ baseUrl: new URL('http://localhost:3000/') });
-    (tools as any).atomicCredentials = {
-      login: async (_profile: unknown, email: string, password: string) => {
-        assert.equal(email, 'person@example.com');
-        assert.equal(password, 'one-time-password');
-        return { accessToken: 'atomic-access-token', refreshToken: 'rotated-cookie', expiresIn: 900 };
-      },
-    };
     const result = await tools.connectAtomicUserCredential('atomic-local', 'person@example.com', 'one-time-password', principal);
     assert.equal(result.connected, true);
     assert.equal(stored.tenantId, principal.tenantId);
@@ -64,13 +71,12 @@ test('Atomic PER_USER connect encrypts both tokens before persistence', async ()
   } finally { restore(); }
 });
 
-test('invalid Atomic credentials are sanitized and do not persist a session', async () => {
+test('invalid Atomic credentials are sanitized and do not persist a session', async (t) => {
   const restore = withEncryptionKey();
   let upserts = 0;
   try {
-    const tools = new BackendTools({ customToolConnectionCredential: { upsert: async () => { upserts++; } } } as any);
-    (tools as any).atomicUserAuthProfile = async () => ({ baseUrl: new URL('http://localhost:3000/') });
-    (tools as any).atomicCredentials = { login: async () => { throw new CustomToolError('LOGIN_REJECTED', 401); } };
+    t.mock.method(AtomicCookieCredentialAdapter.prototype, 'login', async () => { throw new CustomToolError('CONNECTION_AUTHENTICATION_FAILED', 401); });
+    const tools = new BackendTools({ customToolConnectionProfile, customToolConnectionCredential: { upsert: async () => { upserts++; } } } as any);
     await assert.rejects(
       tools.connectAtomicUserCredential('atomic-local', 'person@example.com', 'wrong-password', principal),
       (error: unknown) => error instanceof UnauthorizedException && error.message === 'ATOMIC_CREDENTIALS_INVALID',

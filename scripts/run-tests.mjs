@@ -14,6 +14,11 @@ const testFiles = readdirSync('test')
   .sort()
   .map((name) => resolve('test', name));
 
-const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...testFiles], { stdio: 'inherit' });
+const unit = mode === 'unit';
+const args = unit ? ['--import', './test/unit-network.mjs'] : [];
+const result = spawnSync(process.execPath, ['--import', 'tsx', ...args, '--test', ...testFiles], {
+  stdio: 'inherit',
+  env: unit ? { PATH: process.env.PATH, TMPDIR: process.env.TMPDIR, NODE_ENV: 'test', ICN_SEMANTIC_PLAN_ENABLED: 'true', DOTENV_CONFIG_PATH: '/dev/null' } : process.env,
+});
 if (result.error) throw result.error;
 process.exit(result.status ?? 1);

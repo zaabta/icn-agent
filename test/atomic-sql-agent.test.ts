@@ -112,17 +112,16 @@ test('prevalidates SQL security before sending a candidate to the LLM reviewer',
         : 'SELECT count(*) AS reports FROM public.daily_reports d LIMIT 1', parameters: [] } };
     } }),
   };
-  const result = await runAtomicSqlQuestion({
+  await assert.rejects(runAtomicSqlQuestion({
     principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
     service: { getSchemaCatalog: () => ATOMIC_SQL_SCHEMA, getRelationships: () => getApprovedSqlRelationships(),
       execute: async () => { executions++; return { columns: [{ name: 'reports', type: 'integer' }], rows: [{ reports: 4 }], rowCount: 1 }; } } as any,
     question: 'Report count', history: [], runtime: { provider: 'openai', model: 'planner-test', apiKey: 'test' } as any,
     requestId: 'sql-prevalidation-test', signal: new AbortController().signal, privacy: createPrivacyGateway(), model,
-  });
-  assert.equal(result.rows[0]?.reports, 4);
-  assert.equal(queryCalls, 2);
-  assert.equal(checkerCalls, 1);
-  assert.equal(executions, 1);
+  }), /SQL_PROTECTED_COLUMN_PROJECTION/);
+  assert.equal(queryCalls, 1);
+  assert.equal(checkerCalls, 0);
+  assert.equal(executions, 0);
 });
 
 test('rejects unresolved privacy references before SQL review or database execution', async () => {

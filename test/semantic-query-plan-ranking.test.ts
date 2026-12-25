@@ -100,6 +100,10 @@ test('same-measure period comparisons keep independent period filters and calcul
   assert.match(result.sql, /SUM\(s0\."total_fm_hours"\) FILTER \(WHERE .*year.*month.*\) AS first_value/);
   assert.match(result.sql, /second_value - period_values\.first_value\) AS difference/);
   assert.match(result.sql, /AS percentage_change/);
+  assert.ok('periods' in result.operation);
+  assert.deepEqual(result.operation.periods.map(period => [period.labelParameter, ...period.filters.map(f => f.parameter)]),
+    [['$5','$1','$2'],['$6','$3','$4']]);
+  assert.deepEqual(result.operation.result, ['first_period_label','first_period_value','second_period_label','second_period_value','difference','percentage_change']);
   assert.deepEqual(result.parameters, ['2026', '10', '11', '2026', 'October 2026', 'November 2026', '0', '100']);
   await validateAtomicSql(result.sql, result.parameters, schema, relationships);
 });

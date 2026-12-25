@@ -1,3 +1,4 @@
+import './unit-network.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BackendTools } from '../src/agent/tools/backend-tools.js';
@@ -26,7 +27,7 @@ const profile = (id: string, tenantId: string, baseUrl = 'https://8.8.8.8/v1') =
 
 function approvalFixture() {
   const row: any = {
-    ...profile('atomic', 'tenant-a', 'https://stagingatomic.ictasnukleer.com.tr/'),
+    ...profile('atomic', 'tenant-a', 'https://atomic.example.test/'),
     privateNetworkAccess: true,
     authStrategy: 'ATOMIC_COOKIE_REFRESH',
   };
@@ -61,8 +62,8 @@ function approvalFixture() {
     auditLog: { create: async ({ data }: any) => { audit.push(data); return data; } },
   };
   db.$transaction = async (run: any) => run(db);
-  const tools: any = new BackendTools(db as PrismaService);
-  tools.resolvePrivateDestination = async (endpoint: string) => {
+  const tools = new BackendTools(db as PrismaService);
+  tools['profiles'].resolvePrivateDestination = async (endpoint: string) => {
     const url = new URL(endpoint);
     return { hostname: url.hostname, port: Number(url.port || 443), addresses: [url.hostname.startsWith('new') ? '172.22.3.204' : '172.22.3.203'] };
   };
@@ -213,7 +214,7 @@ test('local Atomic profile approval is stored in PostgreSQL and ignored in produ
     }, 'tenant-a');
     assert.equal(created.authenticationCapabilities.atomicPerUserLogin, true);
     assert.equal(created.allowLocalHttp, true);
-    assert.equal((await (tools as any).resolveConnectionProfile('atomic-local', 'tenant-a')).loopbackOnly, true);
+    assert.equal((await tools['profiles'].resolveConnectionProfile('atomic-local', 'tenant-a'))?.loopbackOnly, true);
     process.env.NODE_ENV = 'production';
     await assert.rejects(
       tools.createConnectionProfile({
@@ -263,9 +264,10 @@ test('profile references resolve only from the database and reject private URLs'
       findUnique: async ({ where }: any) => where.tenantId_id.tenantId === 'tenant-a' ? savedProfile : null,
     },
   } as unknown as PrismaService);
-  const resolved = await (tools as any).resolveConnectionProfile('crm', 'tenant-a');
+  const resolved = await tools['profiles'].resolveConnectionProfile('crm', 'tenant-a');
+  assert.ok(resolved);
   assert.equal(resolved.baseUrl.href, 'https://8.8.8.8/');
-  assert.equal(await (tools as any).resolveConnectionProfile('crm', 'tenant-b'), undefined);
+  assert.equal(await tools['profiles'].resolveConnectionProfile('crm', 'tenant-b'), undefined);
   await assert.rejects(
     tools.createConnectionProfile(
       { id: 'internal', displayName: 'Internal', baseUrl: 'https://127.0.0.1/admin' },
@@ -281,7 +283,7 @@ test('any authenticated tenant user can request and approve exact DNS details, i
   await assert.rejects(tools.approvePrivateDestination('atomic', 'tenant-b', 'other-tenant-user', 'APPROVED'), /CONNECTION_PROFILE_NOT_FOUND/);
   const pending = await tools.requestPrivateDestinationApproval('atomic', 'tenant-a', 'profile-owner');
   assert.equal(pending.status, 'PENDING');
-  assert.equal(pending.hostname, 'stagingatomic.ictasnukleer.com.tr');
+  assert.equal(pending.hostname, 'atomic.example.test');
   assert.equal(pending.port, 443);
   assert.deepEqual(pending.addresses, ['172.22.3.203']);
   assert.deepEqual(row.privateDestinationAddresses, ['172.22.3.203']);
@@ -309,8 +311,8 @@ test('a changed destination address supersedes approval and creates a fresh pend
   const { tools, row, approvals } = approvalFixture();
   await tools.requestPrivateDestinationApproval('atomic', 'tenant-a', 'profile-owner');
   await tools.approvePrivateDestination('atomic', 'tenant-a', 'profile-owner', 'APPROVED');
-  (tools as any).resolvePrivateDestination = async () => ({
-    hostname: 'stagingatomic.ictasnukleer.com.tr', port: 443, addresses: ['172.22.3.204'],
+  tools['profiles'].resolvePrivateDestination = async () => ({
+    hostname: 'atomic.example.test', port: 443, addresses: ['172.22.3.204'],
   });
   const refreshed = await tools.requestPrivateDestinationApproval('atomic', 'tenant-a', 'profile-owner');
   assert.equal(approvals[0].status, 'SUPERSEDED');
@@ -324,9 +326,9 @@ test('changing profile hostname invalidates its previous approval and requires a
   await tools.requestPrivateDestinationApproval('atomic', 'tenant-a', 'profile-owner');
   await tools.approvePrivateDestination('atomic', 'tenant-a', 'profile-owner', 'APPROVED');
   await tools.updateConnectionProfile('atomic', {
-    baseUrl: 'https://new-stagingatomic.ictasnukleer.com.tr/',
+    baseUrl: 'https://new-atomic.example.test/',
   }, 'tenant-a', 'profile-owner');
-  assert.equal(row.baseUrl, 'https://new-stagingatomic.ictasnukleer.com.tr/');
+  assert.equal(row.baseUrl, 'https://new-atomic.example.test/');
   assert.deepEqual(row.privateDestinationAddresses, []);
   assert.equal(approvals[0].status, 'SUPERSEDED');
 });
@@ -335,11 +337,12 @@ test('runtime approval is loaded from PostgreSQL for the exact tenant and fails 
   const { tools } = approvalFixture();
   await tools.requestPrivateDestinationApproval('atomic', 'tenant-a', 'profile-owner');
   await tools.approvePrivateDestination('atomic', 'tenant-a', 'profile-owner', 'APPROVED');
-  const runtimeProfile = await (tools as any).resolveConnectionProfile('atomic', 'tenant-a');
+  const runtimeProfile = await tools['profiles'].resolveConnectionProfile('atomic', 'tenant-a');
+  assert.ok(runtimeProfile?.resolvePrivateDestinationApproval);
   assert.deepEqual(await runtimeProfile.resolvePrivateDestinationApproval(runtimeProfile.baseUrl), {
-    hostname: 'stagingatomic.ictasnukleer.com.tr', port: 443, addresses: ['172.22.3.203'],
+    hostname: 'atomic.example.test', port: 443, addresses: ['172.22.3.203'],
   });
-  assert.equal(await (tools as any).resolveConnectionProfile('atomic', 'tenant-b'), undefined);
+  assert.equal(await tools['profiles'].resolveConnectionProfile('atomic', 'tenant-b'), undefined);
   await tools.approvePrivateDestination('atomic', 'tenant-a', 'profile-owner', 'REVOKED');
   assert.equal(await runtimeProfile.resolvePrivateDestinationApproval(runtimeProfile.baseUrl), undefined);
 });

@@ -247,6 +247,17 @@ test('validated lookup and two-period identity comparison execute against Postgr
       assert.equal(tenResult.rowCount, 10);
       assert.equal(new Set(tenResult.rows.map((row: any) => row.personnel_ref)).size, 10);
       assert.ok(tenResult.rows.every((row: any) => row.dimension_1_department !== 'OLD'));
+      // Reverse physical insertion order to check that bounded lookups retain the selected row order.
+      const group = Array.from({ length: 40 }, (_, i) => ({
+        id: '55555555-5555-4555-8555-' + String(i + 1).padStart(12, '0'),
+        name: 'Fixture' + i + ' Subject', department: 'UNIT-' + i,
+      }));
+      for (const person of [...group].reverse())
+        await db.query('INSERT INTO personnel VALUES ($1,$2,$3,$4)', [person.id, person.department, person.name.split(' ')[0], 'Subject']);
+      const gateway = createPrivacyGateway();
+      const priorRows = group.map(person => ({ personnel_ref: gateway.protectIdentity(person.name, person.id) }));
+      const rankingEvidence = { ...cached(gateway, priorRows[0]!.personnel_ref), data: { rows: priorRows, rowCount: 40 },
+        localPersonnelReferences: gateway.exportPersonnelReferences(priorRows) };
       // Exercise the actual graph, SQL planner/compiler, AST validator, database,
       // renderer and cache hand-off across independently created graphs.
       const outbound: string[] = [];
@@ -256,6 +267,35 @@ test('validated lookup and two-period identity comparison execute against Postgr
       const oldFlag = process.env.ICN_SEMANTIC_PLAN_ENABLED;
       process.env.ICN_SEMANTIC_PLAN_ENABLED = 'true';
       try {
+        let batches = 0;
+        const lookupModel = { withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
+          const payload = JSON.stringify(messages);
+          assert.ok(group.every(person => !payload.includes(person.id) && !payload.includes(person.name)));
+          if (schema.shape.planJson) {
+            batches++;
+            return { parsed: { planJson: JSON.stringify({ ...planFor('department'),
+              identity: { column: 'public.personnel.id', reference: null, references: 'selected', include: true } }) } };
+          }
+          if (schema.shape.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+          if (!batches) return { parsed: { route: 'workspace', operation: 'registered_tool', toolId: 'sql_analytics',
+            contextRelevant: true, resolvedRequest: 'Retrieve current departments for selected subjects',
+            entitySelection: { evidenceId: 'P1', rows: 'all', mode: 'attributes' },
+            scopeResolution: { relation: 'change', constraints: [], removedDimensions: [] } } };
+          assert.ok(payload.includes('col2'));
+          return { parsed: { operation: 'respond', contextRelevant: true, resolvedRequest: 'Show the departments',
+            allRows: { fields: ['col1', 'col2'] },
+            evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1','T2'], gaps: [] } } };
+        } }) } as any;
+        const largeGraph = createLangGraphOrchestrator({ principal, runtime,
+          models: { router: lookupModel, planner: lookupModel, answer: lookupModel },
+          typegraph: {} as any, atomicSqlAnalytics: service, onToolAudit: async () => undefined,
+          capabilities: { sqlAnalytics: true, rag: false, mcp: false, customTools: false } });
+        const large = await largeGraph.invoke({ message: 'Show all their current departments', history: [],
+          toolEvidence: [rankingEvidence], signal: new AbortController().signal });
+        assert.equal(batches, 2);
+        assert.deepEqual(large.toolEvidence.flatMap(entry => (entry.data as {rows: {dimension_1_department:string}[]}).rows
+          .map(row => row.dimension_1_department)), group.map(p => p.department));
+        assert.ok(group.every(p => large.answer.split('\n').some(line => line.includes(p.name) && line.includes(p.department))));
         for (const [kind, question, fields] of [
           ['rank', 'Kasım 2026 en fazla mesai yapan 10 personel kim?', ['personnel_ref', 'measure_value']],
           ['batch', 'Bunlar hangi departmanda çalışıyorlar?', ['personnel_ref', 'dimension_1_department']],
@@ -339,7 +379,9 @@ test('validated lookup and two-period identity comparison execute against Postgr
                 task = department ? `Find current department of ${ref}` : `Compare October and November 2026 overtime for ${ref}`;
               }
               return { parsed: { route: 'workspace', operation: 'registered_tool', toolId: 'sql_analytics',
-                contextRelevant: kind !== 'rank', resolvedRequest: task,
+                contextRelevant: kind !== 'rank', resolvedRequest: kind === 'period' ? question : task,
+                ...(kind === 'top1' ? { entitySelection: 'none' } : kind === 'period'
+                  ? { entitySelection: { evidenceId: 'P1', rows: 'single', mode: 'individual' } } : {}),
                 scopeResolution: { relation: kind === 'rank' ? 'new' : 'change', constraints: [],
                   removedDimensions: [] } } };
             } }),
@@ -390,4 +432,119 @@ test('validated lookup and two-period identity comparison execute against Postgr
       else process.env.ICN_PERSONNEL_FM_TENANT_ID = savedTenant;
     }
   } finally { await db.close(); }
+});
+
+test('repeated references collapse by authorized ID and missing row bindings invalidate the cache', () => {
+  const old = createPrivacyGateway();
+  const a = old.protectIdentity(name, firstId);
+  const b = createPrivacyGateway().protectIdentity(name, firstId);
+  const c = old.protectIdentity(name, secondId);
+  const evidence = { ...cached(old, a), localPersonnelReferences: [
+    { reference: a, id: firstId }, { reference: b, id: firstId }, { reference: c, id: secondId },
+  ], data: { rows: [a, b, c].map(personnel_ref => ({ personnel_ref })) } };
+  const fresh = createPrivacyGateway();
+  const [result] = rehydratePersonnelEvidence([evidence], principal, fresh, directory);
+  assert.equal(result?.localPersonnelReferences?.length, 2);
+  const tokens = (result!.data as {rows: {personnel_ref: string}[]}).rows.map(row => row.personnel_ref);
+  assert.equal(tokens[0], tokens[1]);
+  assert.notEqual(tokens[0], tokens[2]);
+  assert.deepEqual(tokens.map(token => fresh.getPersonnelReference(token)?.id), [firstId, firstId, secondId]);
+  assert.deepEqual(rehydratePersonnelEvidence([{ ...evidence, localPersonnelReferences: evidence.localPersonnelReferences.slice(1) }],
+    principal, fresh, directory), []);
+});
+
+test('explicit normalized subject replaces a previous selection and duplicate or invalid subjects require clarification', async () => {
+  const old = createPrivacyGateway();
+  const prior = cached(old, old.protectIdentity(name, firstId));
+  const unique = 'Nuray Türel';
+  const people = [...directory.slice(0, 2), { id: thirdId, name: unique }];
+  const runtime = { router: modelRuntime, planner: modelRuntime, answer: modelRuntime } as any;
+  for (const [message, expected] of [['nuray turel hangi departmanda?', 'exact'], [name + ' hangi departmanda?', 'ambiguous'], ['John Smith', 'missing'],
+    ['⟦VALUE:STRING:' + firstId + '⟧', 'invalid']] as const) {
+    let authorized = 0;
+    const model = { withStructuredOutput: (schema: any) => ({ invoke: async (messages: any[]) => {
+      const payload = JSON.stringify(messages);
+      for (const value of [unique, 'nuray turel', 'John Smith', name, firstId, secondId, thirdId]) assert.ok(!payload.includes(value));
+      if (expected !== 'exact') {
+        assert.ok(payload.includes(expected));
+        return { parsed: { operation: 'clarify', reply: 'Hangi çalışanı kastediyorsunuz?', missingFields: ['person'] } };
+      }
+      if (schema.shape.planJson) {
+        const ref = String(messages[1].content).match(/⟪ICN_MASKED_VALUE_\d+⟫/)?.[0];
+        assert.ok(ref);
+        return { parsed: { planJson: JSON.stringify(planFor('department', ref)) } };
+      }
+      if (schema.shape.resultScope) return { parsed: { decision: 'accept', resultScope: 'all_matching', issueCodes: [], repairGuidance: null } };
+      if (schema.shape.answer) {
+        const cell = payload.match(/ICNCELL_[A-Za-z0-9_]+?_END/)?.[0];
+        assert.ok(cell);
+        return { parsed: { answer: cell, sourceIds: [], answerStatus: 'answered' } };
+      }
+      if (payload.includes('T1') && authorized) return { parsed: { operation: 'respond', contextRelevant: true,
+        resolvedRequest: 'Current department', allRows: { fields: ['department'] },
+        evidenceAssessment: { status: 'sufficient', gaps: [], evidenceIds: ['T1'] } } };
+      return { parsed: { operation: 'registered_tool', toolId: 'sql_analytics', contextRelevant: false, entitySelection: 'none',
+        resolvedRequest: 'Current department of the named subject', scopeResolution: { relation: 'new', constraints: [], removedDimensions: [] } } };
+    } }) } as any;
+    const service = { isReady: true, canUsePersonnelIdentity: () => true, readPersonnelDirectory: async () => people,
+      getSchemaCatalog: () => ATOMIC_SQL_SCHEMA, getRelationships: getApprovedSqlRelationships,
+      authorizePersonnelIdentity: async (input: {personnelId: string; requestId: string}) => {
+        authorized++;
+        assert.equal(input.personnelId, thirdId);
+        return { ...input, ...principal, ids: [thirdId], outputAlias: 'personnel_ref' };
+      },
+      execute: async () => ({ columns: [{ name: 'department', type: 'string' }], rows: [{ department: 'OFFICE' }], rowCount: 1 }),
+    } as any;
+    const graph = createLangGraphOrchestrator({ principal, runtime, models: { router: model, planner: model, answer: model },
+      typegraph: {} as any, atomicSqlAnalytics: service, onToolAudit: async () => undefined,
+      capabilities: { sqlAnalytics: true, rag: false, mcp: false, customTools: false } });
+    const result = await graph.invoke({ message, history: [], toolEvidence: [prior], signal: new AbortController().signal });
+    assert.equal(authorized, expected === 'exact' ? 1 : 0);
+    if (expected !== 'exact') assert.equal(result.outcome, 'clarification');
+    else assert.equal(result.answer, 'OFFICE');
+  }
+});
+
+test('capped comparison returns protected partial rows without replanning or sending records to a model', async () => {
+  const old = process.env.ICN_SEMANTIC_PLAN_ENABLED;
+  process.env.ICN_SEMANTIC_PLAN_ENABLED = 'true';
+  try {
+    let calls = 0, executions = 0;
+    const message = 'Show every recorded amount, individual limit and excess';
+    const model = { withStructuredOutput: (schema: any) => ({ invoke: async (messages: unknown[]) => {
+      calls++;
+      assert.ok(!JSON.stringify(messages).includes('8172.45'));
+      if (schema.shape.planJson) return { parsed: { planJson: JSON.stringify({
+        source, dimensions: [], filters: [], top: null,
+        fieldComparison: { stage: 'record', left: source+'.total_fm_hours', right: source+'.fm_limit_hours',
+          operator: null, output: 'records' }, measure: { operation: 'lookup_record', column: source+'.excess_fm_hours' },
+      }) } };
+      if (schema.shape.resultScope) return { parsed: { decision:'accept', resultScope:'all_matching', issueCodes:[], repairGuidance:null } };
+      assert.equal(calls, 1, 'unexpected replanning or answer model call');
+      return { parsed: { route:'workspace', operation:'registered_tool', toolId:'sql_analytics',
+        contextRelevant:false, resolvedRequest:message, scopeResolution:{relation:'new',constraints:[],removedDimensions:[]} } };
+    } }) } as any;
+    const graph = createLangGraphOrchestrator({ principal, runtime: {router:modelRuntime,planner:modelRuntime,answer:modelRuntime} as any,
+      models: {router:model,planner:model,answer:model}, typegraph:{} as any, onToolAudit:async()=>undefined,
+      capabilities:{sqlAnalytics:true,rag:false,mcp:false,customTools:false}, atomicSqlAnalytics:{
+        isReady:true, getSchemaCatalog:()=>ATOMIC_SQL_SCHEMA, getRelationships:getApprovedSqlRelationships,
+        execute: async () => {
+          executions++;
+          return {rowCount:100,limitReached:true,provenance:{appliedLimit:100,limitReached:true},
+            columns:['left_value','right_value','recorded_value'].map(name=>({name,type:'number',classification:'AGGREGATE'})),
+            rows:Array.from({length:100},(_,i)=>({left_value:'8172.45',right_value:i?10:null,recorded_value:i?'8162.45':null}))};
+        },
+      } as any });
+    const result = await graph.invoke({message,history:[],signal:new AbortController().signal});
+    assert.equal(executions,1);
+    assert.equal(calls,3);
+    assert.equal(result.terminationReason,'evidence_incomplete');
+    assert.equal(result.verificationStatus,'unverified');
+    assert.match(result.answer,/100 rows/);
+    assert.equal(result.answer.split('8,172.45').length-1,100);
+    assert.doesNotMatch(result.answer,/⟦|ICNCELL|ICN_MASKED/);
+  } finally {
+    if (old === undefined) delete process.env.ICN_SEMANTIC_PLAN_ENABLED;
+    else process.env.ICN_SEMANTIC_PLAN_ENABLED = old;
+  }
 });

@@ -21,6 +21,8 @@ function diagnostic(value: unknown) {
 
 // Fixed developer-authored guidance only; never forward arbitrary validation messages or values.
 const recoveryGuidance: Readonly<Record<string, string>> = Object.freeze({
+  entity_fields_invalid: 'Use every current entity batch ID exactly once. Copy requested field names verbatim from the supplied fields arrays including all dimension prefixes. Do not invent labels.',
+  entity_selection_invalid: 'For a SQL follow-up select the relevant prior evidenceId and rows using entitySelection and contextRelevant true. Use none for an independent population. Clarify missing or ambiguous subjects without selecting tools.',
   local_measure_invalid: 'Select localMeasure only for workspace respond with sufficient evidence, exactly one eligible matching evidence ID, and no allRows. Otherwise retrieve authorized evidence or omit localMeasure.',
   scope_required: 'For initial workspace operations other than clarify, provide scopeResolution and a complete nonempty resolvedRequest.',
   scope_dimensions_invalid: 'Use unique dimension names. Removed dimensions must not remain active and require relation change.',

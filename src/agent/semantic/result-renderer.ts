@@ -33,12 +33,34 @@ export function displayNumber(value: unknown, locale: Presentation['locale']): u
   if (!m) return value;
   return m[1] + m[2].replace(/\B(?=(\d{3})+(?!\d))/g, locale === 'tr' ? '.' : ',') + (m[3] === undefined ? '' : (locale === 'tr' ? ',' : '.') + m[3]);
 }
-// Render only a complete, authorized SQL result selected by the planner.
-export function renderCompleteRows(input: {
+type RowInput = {
   raw: any; protectedResult: any; fields: readonly string[];
   onReject?: (reason: string) => void; presentation?: Presentation;
   authorized: boolean; allowIntentionalTopN?: boolean; restore: (value: unknown) => unknown;
-}): string | undefined {
+};
+export function renderCompleteRows(input: RowInput): string | undefined {
+  return renderRows(input, false);
+}
+
+export function renderCappedComparison(input: RowInput): string | undefined {
+  const { raw, fields } = input;
+  if (!raw?.recordOutputs || raw.resultScope !== 'all_matching' || raw.limitReached !== true ||
+      raw.sqlReview?.decision !== 'accept' || raw.execution?.status !== 'completed' ||
+      raw.provenance?.limitReached !== true || raw.provenance.appliedLimit !== raw.rowCount ||
+      raw.columns?.length !== fields.length || !Object.keys(raw.recordOutputs).every(field => fields.includes(field)))
+    return undefined;
+  const table = renderRows(input, true);
+  if (!table) return undefined;
+  const n = raw.rowCount;
+  const notice = {
+    tr: `Sorgu sınırına ulaşıldı. ${n} satır gösteriliyor. Başka kayıtlar olabilir.`,
+    ar: `بلغ الاستعلام حد العرض. يظهر ${n} صف، وقد توجد سجلات أخرى.`,
+    en: `Query limit reached. Showing ${n} rows. More records may exist.`,
+  }[input.presentation?.locale ?? 'en'];
+  return notice + '\n\n' + table;
+}
+
+function renderRows(input: RowInput, capped: boolean): string | undefined {
   const { raw, protectedResult, fields, authorized, restore } = input;
   const reject = (reason: string) => { input.onReject?.(reason); return undefined; };
   if (!authorized) return reject('authorization_or_execution_contract');
@@ -46,7 +68,7 @@ export function renderCompleteRows(input: {
   if (raw.contextTruncated) return reject('source_truncated');
   const intentionalTopN = input.allowIntentionalTopN === true && raw.resultScope === 'requested_top_n' &&
     raw.orderedTopNEligible === true && raw.hasOrdering === true;
-  if (!intentionalTopN) {
+  if (!intentionalTopN && !capped) {
     if (raw.limitReached !== false) return reject('limit_not_excluded');
     if (raw.resultScope !== 'all_matching') return reject('result_scope_not_all_matching');
   }
@@ -72,7 +94,8 @@ export function renderCompleteRows(input: {
     const measure = field === 'measure_value' && typeof raw.semanticMeasureColumn === 'string' &&
       /^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$/.test(raw.semanticMeasureColumn)
       ? raw.semanticMeasureColumn.split('.').at(-1)! : field;
-    const label = displayField(measure, locale);
+    const source = capped && Object.hasOwn(raw.recordOutputs, field) ? raw.recordOutputs[field] : undefined;
+    const label = displayField(typeof source === 'string' && source.includes('.') ? source.split('.').at(-1)! : measure, locale);
     const aggregations: Record<string, [string, string, string]> = {
       avg: ['Ortalama', 'Average', 'المتوسط'], min: ['En düşük', 'Minimum', 'الأدنى'],
       max: ['En yüksek', 'Maximum', 'الأعلى'],

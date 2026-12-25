@@ -47,9 +47,18 @@ function typegraphFixture(overrides: Record<string, any> = {}): any {
     } : {}),
   };
 }
+const newScope = { relation: 'new', constraints: [], removedDimensions: [] } as const;
+const stopDecision = {
+  operation: 'respond', recoveryAction: 'stop',
+  evidenceAssessment: { status: 'insufficient', evidenceIds: [], gaps: ['No authorized evidence'] },
+};
+
+const unavailable = {
+  answer: 'I could not find enough authorized evidence to answer.', sourceIds: [], answerStatus: 'unavailable',
+} as const;
 function models(
-  plan: unknown,
-  response: { claims: Array<{ text: string; evidenceIds: string[] }>; missingInformation?: string[]; reply?: string },
+  plan: Record<string, unknown>,
+  response: { answer: string; sourceIds: readonly string[]; answerStatus: 'answered' | 'unavailable' },
   count = { router: 0, planner: 0, answer: 0 },
   inspectAnswer?: (messages: unknown[]) => void,
   route: 'conversation' | 'workspace' = 'conversation',
@@ -57,14 +66,19 @@ function models(
   contextRelevant = false,
   inspectPlanner?: (messages: unknown[]) => void,
 ) {
-  const initialDecision = route === 'conversation' ? { operation: 'respond' } : (plan as any);
+  const initialDecision = route === 'conversation' ? { operation: 'respond' } : plan;
   const router: RouterModel = {
     withStructuredOutput: () => ({
       invoke: async (messages) => {
         count.router++;
         inspectRouter?.(messages);
         return {
-          parsed: { ...initialDecision, operation: initialDecision?.operation ?? 'respond', route, contextRelevant,
+          parsed: {
+            ...(route === 'workspace' ? {
+              scopeResolution: { ...newScope, relation: contextRelevant ? 'inherit' : 'new' },
+              resolvedRequest: String((messages[1] as { content: string }).content).split('Current request: ')[1]?.split('\n')[0],
+            } : {}),
+            ...initialDecision, operation: initialDecision?.operation ?? 'respond', route, contextRelevant,
           },
           raw: { usage_metadata: { input_tokens: 2, output_tokens: 1 } },
         };
@@ -76,14 +90,11 @@ function models(
       invoke: async (messages) => {
         count.planner++;
         inspectPlanner?.(messages);
-        return count.planner === 1 ? plan : {
-          parsed: {
-            route,
-            contextRelevant,
-            operation: 'respond',
-            evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] },
-          },
-        };
+        if (response.answerStatus === 'unavailable') return { parsed: stopDecision };
+        assert.match(String((messages[1] as { content: string }).content), /"evidenceId":"T1"/);
+        return { parsed: {
+          operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'], gaps: [] },
+        } };
       },
     }),
   };
@@ -92,22 +103,8 @@ function models(
       invoke: async (messages) => {
         count.answer++;
         inspectAnswer?.(messages);
-        const prompt = String((messages[1] as any)?.content ?? '');
-        const firstEvidenceId = prompt.match(/"evidenceId":"(T[0-9]+:r[0-9]+:c[0-9]+)"/)?.[1] ?? prompt.match(/"evidenceId":"([A-Z][0-9]+)"/)?.[1];
-        const noEvidence = route === 'workspace' && !firstEvidenceId;
-        const noEvidenceText = /[\u0600-\u06ff]/u.test(prompt)
-          ? 'لم أجد أدلة مصرحاً بها كافية للإجابة.'
-          : 'I could not find enough authorized evidence to answer.';
         return {
-          parsed: {
-            ...response,
-            ...(noEvidence ? { claims: [], missingInformation: response.missingInformation?.length ? response.missingInformation : [noEvidenceText] } : {}),
-            ...(route === 'workspace' && firstEvidenceId && response.claims.length
-              ? { claims: response.claims.map((claim) => ({ ...claim, evidenceIds: claim.evidenceIds.length ? claim.evidenceIds : [firstEvidenceId] })) }
-              : {}),
-            missingInformation: noEvidence && !response.missingInformation?.length
-              ? [noEvidenceText] : response.missingInformation ?? [],
-          },
+          parsed: response,
           raw: { usage_metadata: { input_tokens: 4, output_tokens: 3 } },
         };
       },
@@ -135,7 +132,7 @@ test('ordinary conversation skips planner and tools, then uses the answer model 
     onUsage: (record) => {
       usageRoles.push(record.role);
     },
-    models: models({}, { claims: [{ text: 'Hello!', evidenceIds: [] }] }, count),
+    models: models({}, { answer: 'Hello!', sourceIds: [], answerStatus: 'answered' }, count),
   });
   const result = await graph.invoke({
     message: 'Hello there',
@@ -167,7 +164,9 @@ test('Agent decisions cover ordinary, workspace, contextual, and multilingual re
     const count = { router: 0, planner: 0, answer: 0 };
     const selectedModels = models(
       { operation: 'retrieve', query: 'safety violations' },
-      { claims: [{ text: 'Hello.', evidenceIds: [] }] },
+      sample.route === 'conversation' ? { answer: 'Hello.', sourceIds: [], answerStatus: 'answered' }
+        : /[\u0600-\u06ff]/u.test(sample.message)
+          ? { ...unavailable, answer: 'لم أجد أدلة مصرحاً بها كافية للإجابة.' } : unavailable,
       count,
       (messages) => {
         answerPrompt = JSON.stringify(messages);
@@ -311,7 +310,7 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
     models: {
       router: {
         withStructuredOutput: () => ({
-          invoke: async (messages) => { plannerPrompt = JSON.stringify(messages); return { parsed: { route: 'workspace', contextRelevant: true, operation: 'sequence', steps: [
+          invoke: async (messages) => { plannerPrompt = JSON.stringify(messages); return { parsed: { route: 'workspace', contextRelevant: true, scopeResolution: { ...newScope, relation: 'inherit' }, resolvedRequest: 'Compare both sources for shared-context', operation: 'sequence', steps: [
             { operation: 'registered_tool', toolId: 'source_alpha', args: { key: 'shared-context' } },
             { operation: 'registered_tool', toolId: 'source_beta', args: { key: 'shared-context' } },
           ] } }; },
@@ -319,36 +318,18 @@ test('planner selects and executes multiple dynamically catalogued tools with sc
       },
       planner: {
         withStructuredOutput: () => ({
-          invoke: async (messages) => {
-            plannerPrompt = JSON.stringify(messages);
-            if (/"category":"EVIDENCE_REASSESSMENT"/.test(plannerPrompt))
-              return { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: [], gaps: [] } };
-            return {
-              operation: 'sequence',
-              steps: [
-                { operation: 'registered_tool', toolId: 'source_alpha', args: { key: 'shared-context' } },
-                { operation: 'registered_tool', toolId: 'source_beta', args: { key: 'shared-context' } },
-              ],
-            };
-          },
+          invoke: async () => ({ parsed: {
+            operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1', 'T2'], gaps: [] },
+          } }),
         }),
       },
       answer: {
         withStructuredOutput: () => ({
           invoke: async (messages) => {
             answerPrompt = String((messages[1] as any).content);
-            const evidenceIds = [...answerPrompt.matchAll(/"evidenceId":"([TE]\d+)"/g)].map(([, id]) => id!);
-            return {
-              parsed: {
-                claims: [
-                  {
-                    text: 'Combined evidence from both sources.',
-                    evidenceIds,
-                  },
-                ],
-                missingInformation: [],
-              },
-            };
+            assert.match(answerPrompt, /"evidenceId":"T1"/);
+            assert.match(answerPrompt, /"evidenceId":"T2"/);
+            return { parsed: { answer: 'Combined evidence from both sources.', sourceIds: [], answerStatus: 'answered' } };
           },
         }),
       },
@@ -388,14 +369,14 @@ test('router can drop stale structured context without changing authorization or
         withStructuredOutput: () => ({
           invoke: async (messages) => {
             plannerPrompt = JSON.stringify(messages);
-            return { parsed: { route: 'workspace', contextRelevant: false, operation: 'retrieve', query: 'new unrelated request' } };
+            return { parsed: { route: 'workspace', contextRelevant: false, scopeResolution: newScope, resolvedRequest: 'Search the workspace for a new topic', operation: 'retrieve', query: 'new unrelated request' } };
           },
         }),
       },
-      planner: models({}, { claims: [] }).planner,
+      planner: models({}, unavailable).planner,
       answer: {
         withStructuredOutput: () => ({
-          invoke: async () => ({ parsed: { claims: [], missingInformation: [] } }),
+          invoke: async () => ({ parsed: { answer: 'No matching records.', sourceIds: [], answerStatus: 'unavailable' } }),
         }),
       },
     },
@@ -446,7 +427,7 @@ test('requested document source is enforced against verified retrieval metadata'
     runtime,
     models: models(
       { operation: 'retrieve', query: 'requested facts', source: 'requested.pdf' },
-      { claims: [{ text: 'Supported by the requested file.', evidenceIds: ['E1'] }] },
+      { answer: 'Supported by the requested file.', sourceIds: ['E1'], answerStatus: 'answered' },
       undefined,
       undefined,
       'workspace',
@@ -484,7 +465,7 @@ test('missing requested document source is reported without substituting another
     models: {
       ...models(
         { operation: 'retrieve', query: 'requested facts', source: 'requested.pdf' },
-        { claims: [], missingInformation: ['The specifically requested file did not provide relevant evidence; no other file was substituted.'] },
+        unavailable,
         undefined,
         undefined,
         'workspace',
@@ -493,7 +474,7 @@ test('missing requested document source is reported without substituting another
         withStructuredOutput: () => ({
           invoke: async () => {
             answerCalls++;
-            return { parsed: { claims: [], missingInformation: ['The specifically requested file did not return relevant authorized evidence; I did not substitute another source.'] } };
+            return { parsed: { answer: 'The specifically requested file did not return relevant authorized evidence; I did not substitute another source.', sourceIds: [], answerStatus: 'unavailable' } };
           },
         }),
       },
@@ -539,7 +520,7 @@ test('workspace route resolves and validates authorized RAG evidence before stru
   });
   const selected = models(
     { operation: 'retrieve', query: 'beam width' },
-    { claims: [{ text: 'The beam is 350 mm wide.', evidenceIds: ['E1'] }] },
+    { answer: 'The beam is 350 mm wide.', sourceIds: ['E1'], answerStatus: 'answered' },
     count,
     () => {
       assert.equal(count.answer, 1);
@@ -556,6 +537,7 @@ test('workspace route resolves and validates authorized RAG evidence before stru
   assert.ok(order.includes('answer_provider'));
   assert.doesNotMatch(order.join(','), /routing|evidence_collection|source_resolution|evidence_validation|finalization/);
   assert.equal(result.answer, 'The beam is 350 mm wide.');
+  assert.equal(result.outcome, 'success');
   assert.equal(result.verificationStatus, 'unverified');
   assert.deepEqual(result.evidenceReferences[0]?.evidenceIds, ['E1']);
   assert.deepEqual(
@@ -563,7 +545,7 @@ test('workspace route resolves and validates authorized RAG evidence before stru
     ['report page 2'],
   );
   assert.equal(result.sources[0]?.sourceRef, 'report page 2');
-  assert.deepEqual(count, { router: 1, planner: 0, answer: 1 });
+  assert.deepEqual(count, { router: 1, planner: 1, answer: 1 });
 });
 
 test('answer citations stay tied to selected retrieved chunks and retain exact PDF and Excel locations', async () => {
@@ -609,12 +591,7 @@ test('answer citations stay tied to selected retrieved chunks and retain exact P
     runtime,
     models: models(
       { operation: 'retrieve', query: 'policy and costs' },
-      {
-        claims: [
-          { text: 'The policy states the condition.', evidenceIds: ['E1'] },
-          { text: 'The spreadsheet covers costs.', evidenceIds: ['E2'] },
-        ],
-      },
+      { answer: 'The policy states the condition.\nThe spreadsheet covers costs.', sourceIds: ['E1', 'E2'], answerStatus: 'answered' },
       undefined,
       (messages) => {
         answerPrompt = JSON.stringify(messages);
@@ -628,13 +605,15 @@ test('answer citations stay tied to selected retrieved chunks and retain exact P
     signal: new AbortController().signal,
   });
   assert.equal(searches, 1);
+  assert.equal(result.outcome, 'success');
+  assert.equal(result.answer, 'The policy states the condition.\nThe spreadsheet covers costs.');
   assert.deepEqual(
     result.evidenceReferences.map((reference) => reference.evidenceIds),
-    [['E1'], ['E2']],
+    [['E1', 'E2']],
   );
   assert.deepEqual(
     result.evidenceReferences.map((reference) => reference.citationIds),
-    [['C1'], ['C2']],
+    [['C1', 'C2']],
   );
   assert.deepEqual(
     result.sources.map((source) => source.citationId),
@@ -649,7 +628,7 @@ test('answer citations stay tied to selected retrieved chunks and retain exact P
   assert.equal(result.sources[1]?.rowStart, 4);
   assert.equal(result.sources[1]?.rowEnd, 5);
   assert.equal(result.sources[1]?.cellRange, 'A4:B5');
-  assert.match(answerPrompt, /Cite workspace claims with supplied evidence references/i);
+  assert.match(answerPrompt, /Return sourceIds only for document evidence actually used/i);
   assert.match(answerPrompt, /A4:B5/);
 });
 
@@ -659,9 +638,7 @@ test('missing authorized evidence is explained dynamically without unsupported c
     typegraph: typegraphFixture({ searchDocuments: async () => ({ hits: [] }) }),
     principal,
     runtime,
-    models: models({ operation: 'retrieve', query: 'policy' }, {
-      claims: [], missingInformation: ['I could not find authorized evidence to answer.'],
-    }, count, undefined, 'workspace'),
+    models: models({ operation: 'retrieve', query: 'policy' }, unavailable, count, undefined, 'workspace'),
   });
   const result = await graph.invoke({
     message: 'Find policy details in the documents',
@@ -673,7 +650,7 @@ test('missing authorized evidence is explained dynamically without unsupported c
   assert.deepEqual(count, { router: 1, planner: 1, answer: 1 });
 });
 
-test('document inventory answers are generated from tool evidence and cited', async () => {
+test('document inventory answers use T1 without fabricating document citations', async () => {
   const graph = createLangGraphOrchestrator({
     typegraph: typegraphFixture({
       listDocuments: async () => ({ documents: [{ id: 'd1', name: 'report.pdf', type: 'PDF' }] }),
@@ -682,9 +659,13 @@ test('document inventory answers are generated from tool evidence and cited', as
     runtime,
     models: models(
       { operation: 'registered_tool', toolId: 'list_documents', args: {} },
-      { claims: [{ text: 'The workspace includes report.pdf.', evidenceIds: ['T1'] }] },
+      { answer: 'The workspace includes report.pdf.', sourceIds: [], answerStatus: 'answered' },
       undefined,
-      undefined,
+      messages => {
+        const prompt = String((messages[1] as { content: string }).content);
+        assert.match(prompt, /"evidenceId":"T1".*report\.pdf/);
+        assert.match(prompt, /Available document source IDs: \[\]/);
+      },
       'workspace',
     ),
   });
@@ -694,8 +675,9 @@ test('document inventory answers are generated from tool evidence and cited', as
     signal: new AbortController().signal,
   });
   assert.match(result.answer, /report\.pdf/);
-  assert.deepEqual(result.evidenceReferences[0]?.evidenceIds, ['T1']);
-  assert.deepEqual(result.evidenceReferences[0]?.sources, []);
+  assert.deepEqual(result.toolsCalled, ['listDocuments']);
+  assert.deepEqual(result.evidenceReferences, []);
+  assert.deepEqual(result.sources, []);
   assert.equal(result.verificationStatus, 'unverified');
 });
 
@@ -728,10 +710,7 @@ test('structured row answers keep row claims attached to source evidence', async
         toolId: 'structured_row_lookup',
         args: { filters: [{ columnName: 'Department', operator: 'EQ', value: 'Engineering' }] },
       },
-      { claims: [
-        { text: 'Deniz is in row 2.', evidenceIds: ['S1'] },
-        { text: 'Aria is in row 3.', evidenceIds: ['S2'] },
-      ] },
+      { answer: 'Deniz is in row 2.\nAria is in row 3.', sourceIds: ['T1:S1', 'T1:S2'], answerStatus: 'answered' },
       undefined,
       undefined,
       'workspace',
@@ -743,18 +722,15 @@ test('structured row answers keep row claims attached to source evidence', async
     signal: new AbortController().signal,
   });
   assert.match(result.answer, /Deniz is in row 2\./);
-  assert.deepEqual(result.evidenceReferences.map(({ evidenceIds }) => evidenceIds), [['S1'], ['S2']]);
+  assert.deepEqual(result.evidenceReferences.map(({ evidenceIds }) => evidenceIds), [['T1:S1', 'T1:S2']]);
   assert.match(result.answer, /Aria is in row 3\./);
   assert.deepEqual(
     result.sources.map((item) => item.sourceRef),
     [source.sourceRef, source2.sourceRef],
   );
+  assert.deepEqual(result.evidenceReferences[0]?.citationIds, ['C1', 'C2']);
   assert.deepEqual(
-    result.evidenceReferences.map((item) => item.evidenceIds),
-    [['S1'], ['S2']],
-  );
-  assert.deepEqual(
-    result.evidenceReferences.map((item) => item.sources[0]?.sourceRef),
+    result.evidenceReferences.flatMap(item => item.sources.map(source => source.sourceRef)),
     [source.sourceRef, source2.sourceRef],
   );
 });
@@ -788,9 +764,9 @@ test('registered custom tools execute through the registry with current catalog 
     runtime,
     models: models(
       { operation: 'registered_tool', toolId, args: { project: 'alpha' } },
-      { claims: [{ text: 'There are 7 items.', evidenceIds: ['T1'] }] },
+      { answer: 'There are 7 items.', sourceIds: [], answerStatus: 'answered' },
       undefined,
-      undefined,
+      messages => assert.match(String((messages[1] as { content: string }).content), /"evidenceId":"T1"/),
       'workspace',
     ),
   });
@@ -802,7 +778,8 @@ test('registered custom tools execute through the registry with current catalog 
   assert.ok(execution);
   assert.equal((execution as unknown[])[0] && ((execution as unknown[])[0] as any).id, toolId);
   assert.equal(((execution as unknown[])[4] as any).snapshotVersion, 3);
-  assert.deepEqual(result.evidenceReferences[0]?.evidenceIds, ['T1']);
+  assert.deepEqual(result.evidenceReferences, []);
+  assert.deepEqual(result.toolEvidence.map(item => item.toolId), [toolId]);
   assert.deepEqual(result.toolEvidence[0]?.input, { project: 'alpha' });
   assert.equal(result.toolEvidence[0]?.version, 3);
   assert.ok(result.toolEvidence[0]?.capturedAt);
@@ -845,8 +822,9 @@ test('related follow-up reuses compatible prior Custom Tool evidence when no new
     principal,
     runtime,
     models: models(
-      { operation: 'respond' },
-      { claims: [{ text: 'Department A has the highest total overtime.', evidenceIds: ['T1'] }] },
+      { operation: 'respond', resolvedRequest: 'Which department had the most overtime in November 2026?',
+        evidenceAssessment: { status: 'sufficient', evidenceIds: ['P1'], gaps: [] } },
+      { answer: 'Department A has the highest total overtime.', sourceIds: [], answerStatus: 'answered' },
       undefined,
       (messages) => {
         answerPrompt = JSON.stringify(messages);
@@ -889,9 +867,15 @@ test('related follow-up reuses compatible prior Custom Tool evidence when no new
   });
   assert.equal(executions, 0);
   assert.match(routerPrompt, /custom_department_hours/);
-  assert.match(answerPrompt, /FR_/);
+  assert.match(answerPrompt, /⟪ICN_MASKED_VALUE_\d+⟫/);
+  assert.doesNotMatch(answerPrompt, /\b184\b/);
+  assert.match(answerPrompt, /T1/);
+  assert.match(answerPrompt, /November 2026/);
+  assert.equal(plannerPrompt, '');
   assert.equal(result.outcome, 'success');
-  assert.deepEqual(result.evidenceReferences[0]?.evidenceIds, ['T1']);
+  assert.deepEqual(result.evidenceReferences, []);
+  assert.deepEqual(result.toolEvidence.map(item => item.toolId), [toolId]);
+  assert.deepEqual(result.toolEvidence[0]?.input, { month: 11, year: 2026 });
 });
 
 test('prior tool evidence is excluded after authorization loss or configuration version change', async () => {
@@ -915,22 +899,19 @@ test('prior tool evidence is excluded after authorization loss or configuration 
       runtime,
       models: models(
         {
-          operation: 'respond',
+          operation: 'clarify', reply: 'Which current source should I use?', missingFields: ['source'],
           evidenceAssessment: {
             status: 'insufficient',
             evidenceIds: [],
             gaps: ['current authorized result'],
           },
         },
-        { claims: [] },
+        unavailable,
         undefined,
         undefined,
         'workspace',
-        undefined,
+        (messages) => { plannerPrompt = String((messages[1] as { content: string }).content); },
         true,
-        (messages) => {
-          plannerPrompt = JSON.stringify(messages);
-        },
       ),
     });
     const result = await graph.invoke({
@@ -952,7 +933,10 @@ test('prior tool evidence is excluded after authorization loss or configuration 
       signal: new AbortController().signal,
     });
     assert.equal(result.citationValidation, 'no-evidence');
+    assert.match(plannerPrompt, /Compatible prior evidence: \[\]/);
     assert.doesNotMatch(plannerPrompt, /987654321/);
+    assert.deepEqual(result.toolsCalled, []);
+    assert.equal(result.outcome, 'clarification');
   }
 });
 
@@ -979,7 +963,7 @@ test('an empty document search does not suppress a planned authorized Custom Too
     runtime,
     models: models(
       { operation: 'registered_tool', toolId, args: {} },
-      { claims: [{ text: 'Department A has the most total overtime.', evidenceIds: ['T1'] }] },
+      { answer: 'Department A has the most total overtime.', sourceIds: [], answerStatus: 'answered' },
       undefined,
       undefined,
       'workspace',
@@ -1004,9 +988,14 @@ test('Planner selects a distinct authorized measure when prior similar evidence 
     {
       operation: 'registered_tool',
       toolId: totalTool,
+      resolvedRequest: 'Rank departments by total overtime hours for November 2026.',
+      scopeResolution: {
+        relation: 'change', changedDimensions: ['measure'], removedDimensions: [],
+        constraints: [{ dimension: 'measure', value: 'hours' }, { dimension: 'period', value: 'November' }],
+      },
       args: { year: 2026, month: 11 },
     },
-    { claims: [{ text: 'Department A has the highest total overtime.', evidenceIds: ['T2'] }] },
+    { answer: 'Department A has the highest total overtime.', sourceIds: [], answerStatus: 'answered' },
     undefined,
     (messages) => {
       assert.ok(JSON.stringify(messages).includes('totalHours'));
@@ -1061,6 +1050,11 @@ test('Planner selects a distinct authorized measure when prior similar evidence 
     toolEvidence: [
       {
         toolId: priorTool,
+        scope: { tenantId: principal.tenantId, userId: principal.userId },
+        execution: { status: 'completed', evidence: { execution: 'completed', authorization: 'authorized',
+          completeness: 'complete', intentSatisfied: true, answerVerified: 'unverified', reason: 'all_matching_rows_returned' } },
+        requestedScope: { relation: 'new', removedDimensions: [],
+          constraints: [{ dimension: 'measure', value: 'count' }, { dimension: 'period', value: 'November' }] },
         version: 1,
         input: {},
         data: { count: 12 },
@@ -1074,6 +1068,8 @@ test('Planner selects a distinct authorized measure when prior similar evidence 
     signal: new AbortController().signal,
   });
   assert.deepEqual(executionIds, [totalTool]);
+  assert.deepEqual(result.toolEvidence.find(item => item.toolId === totalTool)?.requestedScope?.constraints,
+    [{ dimension: 'measure', value: 'hours' }, { dimension: 'period', value: 'November' }]);
   assert.match(agentPrompt, /employees exceeding a configured threshold/);
   assert.match(agentPrompt, /summed overtime hours/);
   assert.equal(result.outcome, 'success');
@@ -1089,31 +1085,40 @@ test('an initial Agent respond goes directly to Answer Provider without mandator
     principal,
     runtime,
     models: {
-      ...models({ operation: 'respond' }, { claims: [], reply: 'The workspace did not provide enough evidence.' }, undefined, undefined, 'workspace'),
-      answer: { withStructuredOutput: () => ({ invoke: async () => { answerCalls++; return { parsed: { claims: [], missingInformation: ['The workspace did not provide enough evidence.'] } }; } }) },
+      ...models({ operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['P1'], gaps: [] } }, unavailable, undefined, undefined, 'workspace', undefined, true),
+      answer: { withStructuredOutput: () => ({ invoke: async () => { answerCalls++; return { parsed: { answer: 'The workspace did not provide enough evidence.', sourceIds: [], answerStatus: 'unavailable' } }; } }) },
     },
   });
   const result = await graph.invoke({
     message: 'Check this workspace data.',
     history: [],
+    toolEvidence: [{ toolId: 'custom_lookup', version: 1, input: {}, data: { count: 3 }, capturedAt: new Date().toISOString() }],
     signal: new AbortController().signal,
   });
   assert.equal(answerCalls, 1);
+  assert.equal(result.llmCalls, 2);
   assert.equal(result.toolsCalled.length, 0);
   assert.equal(result.terminationReason, 'agent_selected_no_tool');
   assert.equal(result.outcome, 'empty');
 });
 
 test('identical no-evidence respond decisions do not start a no-progress loop', async () => {
+  const calls = { router: 0, planner: 0, answer: 0 };
   const modelSet = models(
     { operation: 'respond' },
-    { claims: [], reply: 'The workspace did not provide enough evidence.' },
-    undefined,
+    unavailable,
+    calls,
     undefined,
     'workspace',
   );
   const graph = createLangGraphOrchestrator({ typegraph: {} as any, principal, runtime, models: modelSet });
-  const result = await graph.invoke({ message: 'Find a supported workspace result.', history: [], signal: new AbortController().signal });
+  await assert.rejects(graph.invoke({ message: 'Find a supported workspace result.', history: [], signal: new AbortController().signal }), /INVALID_MODEL_OUTPUT/);
+  assert.deepEqual(calls, { router: 3, planner: 0, answer: 0 });
+  const noTools = createLangGraphOrchestrator({
+    typegraph: typegraphFixture(), principal, runtime, models: modelSet,
+    capabilities: { rag: false, customTools: false, sqlAnalytics: false, mcp: false },
+  });
+  const result = await noTools.invoke({ message: 'Find a supported workspace result.', history: [], signal: new AbortController().signal });
   assert.equal(result.terminationReason, 'agent_selected_no_tool');
   assert.equal(result.outcome, 'empty');
   assert.equal(result.llmCalls, 2);
@@ -1123,7 +1128,7 @@ test('identical no-evidence respond decisions do not start a no-progress loop', 
 test('a failed tool followed by respond terminates without a no-progress recovery loop', async () => {
   let plannerCalls = 0;
   const planner: PlannerModel = {
-    withStructuredOutput: () => ({ invoke: async () => { plannerCalls++; return { parsed: { operation: 'respond' } }; } }),
+    withStructuredOutput: () => ({ invoke: async () => { plannerCalls++; return { parsed: { operation: 'respond', recoveryAction: 'stop' } }; } }),
   };
   const graph = createLangGraphOrchestrator({
     typegraph: typegraphFixture(), principal, runtime,
@@ -1132,7 +1137,7 @@ test('a failed tool followed by respond terminates without a no-progress recover
       execute: async () => { throw new CustomToolError('HTTP_STATUS', 503); },
     } as any,
     models: {
-      ...models({ operation: 'registered_tool', toolId: 'custom_unavailable', args: {} }, { claims: [], missingInformation: [] }, undefined, undefined, 'workspace'),
+      ...models({ operation: 'registered_tool', toolId: 'custom_unavailable', args: {} }, unavailable, undefined, undefined, 'workspace'),
       planner,
     },
   });
@@ -1216,7 +1221,7 @@ test('answer from partial workspace evidence cannot have a successful outcome', 
     resolvedRequest: 'Check this authorized count.',
     scopeResolution: { relation: 'new', constraints: [], removedDimensions: [] },
     evidenceAssessment: { status: 'partial', evidenceIds: [], gaps: ['Additional evidence is missing.'] } },
-  { claims: [], missingInformation: [] }, undefined, undefined, 'workspace');
+  unavailable, undefined, undefined, 'workspace');
   const graph = createLangGraphOrchestrator({
     typegraph: typegraphFixture(), principal, runtime,
     backendTools: {
@@ -1240,7 +1245,7 @@ test('recoverable tool failure receives bounded recovery and evidence completene
   let executions = 0;
   const modelSet = models(
     { operation: 'registered_tool', toolId: first, args: {} },
-    { claims: [], reply: 'The required source was unavailable.' },
+    unavailable,
     undefined,
     undefined,
     'workspace',
@@ -1256,7 +1261,7 @@ test('recoverable tool failure receives bounded recovery and evidence completene
                 args: {},
                 recoveryAction: 'alternative',
               },
-            } : { parsed: { operation: 'respond', evidenceAssessment: { status: 'sufficient', evidenceIds: ['T1'], gaps: [] } } };
+            } : { parsed: stopDecision };
       },
     }),
   };
@@ -1296,7 +1301,7 @@ test('Planner may request one additional retry only for an explicitly safe upstr
   let executions = 0;
   const modelSet = models(
     { operation: 'registered_tool', toolId, args: { key: 'metric' } },
-    { claims: [{ text: 'The metric is 42.', evidenceIds: ['T1'] }] },
+    { answer: 'The metric is 42.', sourceIds: [], answerStatus: 'answered' },
     undefined,
     undefined,
     'workspace',
@@ -1369,7 +1374,7 @@ test('failed later tool recovers with an alternate capability and preserves earl
         { operation: 'registered_tool', toolId: unavailable, args: {} },
       ],
     },
-    { claims: [{ text: 'The summary and fallback detail support this result.', evidenceIds: ['T1', 'T2'] }] },
+    { answer: 'The summary and fallback detail support this result.', sourceIds: [], answerStatus: 'answered' },
     undefined,
     (messages) => {
       answerPrompt = JSON.stringify(messages);
@@ -1421,7 +1426,9 @@ test('failed later tool recovers with an alternate capability and preserves earl
   assert.match(answerPrompt, /⟪ICN_MASKED_VALUE_/);
   assert.match(answerPrompt, /period totals/);
   assert.equal(result.outcome, 'success');
-  assert.deepEqual(result.evidenceReferences[0]?.evidenceIds, ['T1', 'T2']);
+  assert.deepEqual(result.evidenceReferences, []);
+  assert.deepEqual(result.toolEvidence.map(item => item.toolId), [summary, fallback]);
+  assert.match(answerPrompt, /T1.*T2/);
 });
 
 test('custom tool missing required fields returns a clarification and durable pending call without executing', async () => {
@@ -1430,7 +1437,7 @@ test('custom tool missing required fields returns a clarification and durable pe
   const events: Array<{ name: string; data: Record<string, unknown> }> = [];
   const modelSet = models(
     { operation: 'registered_tool', toolId, args: {} },
-    { claims: [] },
+    unavailable,
     undefined,
     undefined,
     'workspace',
@@ -1451,7 +1458,7 @@ test('custom tool missing required fields returns a clarification and durable pe
   modelSet.answer = {
     withStructuredOutput: () => ({ invoke: async (messages) => {
       assert.match(JSON.stringify(messages), /Ask one concise clarification question in the latest user's language/u);
-      return { parsed: { claims: [], missingInformation: ['Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?'] } };
+      return { parsed: { answer: 'Hangi yıl ve ay için fazla mesai verilerini incelemek istiyorsunuz?', sourceIds: [], answerStatus: 'unavailable' } };
     } }),
   };
   const graph = createLangGraphOrchestrator({
@@ -1516,7 +1523,7 @@ test('intent clarification resumes retrieval with the resolved request, not only
         pendingDisposition: 'resume',
         resolvedRequest: 'Find the highest overtime department in November 2026.',
       },
-      { claims: [] },
+      unavailable,
       undefined,
       undefined,
       'workspace',
@@ -1567,7 +1574,7 @@ test('a follow-up fills pending arguments, revalidates, and completes the same c
     runtime,
     models: models(
       { operation: 'registered_tool', toolId, args: { month: 11 } },
-      { claims: [{ text: 'Engineering had the most overtime.', evidenceIds: ['T1'] }] },
+      { answer: 'Engineering had the most overtime.', sourceIds: [], answerStatus: 'answered' },
       undefined,
       undefined,
       'workspace',
@@ -1628,7 +1635,7 @@ test('a missing argument in a later tool keeps earlier successful tool evidence 
           { operation: 'registered_tool', toolId: second, args: {} },
         ],
       },
-      { claims: [] },
+      unavailable,
       undefined,
       undefined,
       'workspace',
@@ -1680,7 +1687,7 @@ test('upstream failures get a safe answer while auth and permission failures are
       },
       models: models(
         { operation: 'registered_tool', toolId, args: {} },
-        { claims: [], reply: 'The required source was unavailable.' },
+        unavailable,
         undefined,
         undefined,
         'workspace',
@@ -1719,7 +1726,7 @@ test('unregistered tools and invalid built-in arguments fail closed before execu
     runtime,
     models: models(
       { operation: 'registered_tool', toolId: 'custom_missing', args: {} },
-      { claims: [] },
+      unavailable,
       undefined,
       undefined,
       'workspace',
@@ -1744,30 +1751,18 @@ test('unregistered tools and invalid built-in arguments fail closed before execu
     } as any,
     principal,
     runtime,
-    models: (() => {
-      const modelSet = models(
-      {
-        operation: 'registered_tool',
-        toolId: 'structured_data_analytics',
-        args: { operation: 'UNRECOGNIZED' },
-      },
-      { claims: [] },
-      undefined,
-      undefined,
-      'workspace',
-      );
-      modelSet.answer = { withStructuredOutput: () => ({ invoke: async () => ({ parsed: {
-        claims: [], missingInformation: ['Please provide the missing tool arguments.'],
-      } }) }) };
-      return modelSet;
-    })(),
+    models: models(
+      { operation: 'registered_tool', toolId: 'structured_data_analytics', args: { operation: 'UNRECOGNIZED' } },
+      unavailable, undefined, () => assert.fail('A resolved clarification needs no answer call'), 'workspace',
+    ),
   });
   const invalidResult = await invalid.invoke({
     message: 'Analyze the spreadsheet',
     history: [],
     signal: new AbortController().signal,
   });
-  assert.equal(invalidResult.answer, 'Please provide the missing tool arguments.');
+  assert.equal(invalidResult.answer, 'Please provide valid values for: operation.');
+  assert.equal(invalidResult.outcome, 'clarification');
   assert.equal(aggregateCalls, 0);
 });
 
@@ -1796,7 +1791,7 @@ test('structured Excel analytics retain tenant scope and source-linked dynamic e
         toolId: 'structured_data_analytics',
         args: { operation: 'SUM', columnName: 'Cost' },
       },
-      { claims: [{ text: 'The total cost is 42.', evidenceIds: ['T1'] }] },
+      { answer: 'The total cost is 42.', sourceIds: ['T1'], answerStatus: 'answered' },
       undefined,
       undefined,
       'workspace',
@@ -1822,7 +1817,7 @@ test('planner and answer receive masked request data while authorized source met
         assert.doesNotMatch(prompt, /ali@example\.com/);
         const token = prompt.match(/\[FR_[^\]]+\]/)?.[0];
         assert.ok(token);
-        return { operation: 'retrieve', query: `Find ${token} in the document` };
+        return { parsed: { scopeResolution: newScope, resolvedRequest: `Find ${token} in the document`, operation: 'retrieve', query: `Find ${token} in the document` } };
       },
     }),
   };
@@ -1833,8 +1828,7 @@ test('planner and answer receive masked request data while authorized source met
         assert.doesNotMatch(answerPrompt, /ali@example\.com/);
         return {
           parsed: {
-            claims: [{ text: 'The contact value is protected.', evidenceIds: ['E1'] }],
-            missingInformation: [],
+            answer: 'The contact value is protected.', sourceIds: ['E1'], answerStatus: 'answered',
           },
         };
       },
@@ -1858,7 +1852,7 @@ test('planner and answer receive masked request data while authorized source met
     resolveDocumentClassifications: resolveInternalDocuments,
     principal,
     runtime,
-    models: { ...models({}, { claims: [] }, undefined, undefined, 'workspace'), router: planner, planner, answer },
+    models: { ...models({}, { answer: 'Protected contact.', sourceIds: ['E1'], answerStatus: 'answered' }, undefined, undefined, 'workspace'), router: planner, answer },
   });
   const result = await graph.invoke({
     message: 'Find ali@example.com in the document',
@@ -1884,7 +1878,7 @@ test('malformed structured model output gets one bounded schema recovery attempt
     typegraph: {} as any,
     principal,
     runtime,
-    models: { ...models({}, { claims: [] }), answer },
+    models: { ...models({}, unavailable), answer },
   });
   await assert.rejects(
     graph.invoke({ message: 'Hi', history: [], signal: new AbortController().signal }),
@@ -1897,10 +1891,11 @@ test('workspace claims cannot omit their prepared evidence references', async ()
   let answerCalls = 0;
   const answer: AnswerModel = {
     withStructuredOutput: () => ({
-      invoke: async () => {
+      invoke: async (messages) => {
+        assert.match(String((messages[1] as { content: string }).content), /Available document source IDs: \["E1"\]/);
         answerCalls++;
         return {
-          parsed: { claims: [{ text: 'Unsupported fact.', evidenceIds: [] }], missingInformation: [] },
+          parsed: { answer: 'Unsupported fact.', sourceIds: [], answerStatus: 'answered' },
         };
       },
     }),
@@ -1921,7 +1916,7 @@ test('workspace claims cannot omit their prepared evidence references', async ()
     principal,
     runtime,
     models: {
-      ...models({ operation: 'retrieve', query: 'fact' }, { claims: [] }, undefined, undefined, 'workspace'),
+      ...models({ operation: 'retrieve', query: 'fact' }, { answer: 'Unsupported fact.', sourceIds: [], answerStatus: 'answered' }, undefined, undefined, 'workspace'),
       answer,
     },
   });
@@ -1936,7 +1931,7 @@ test('workspace claims cannot omit their prepared evidence references', async ()
   assert.equal(answerCalls, 2);
 });
 
-test('answer generation rejects a hallucinated citation ID without a recovery call', async () => {
+test('answer generation rejects a hallucinated citation ID after bounded recovery', async () => {
   let answerCalls = 0;
   const answer: AnswerModel = {
     withStructuredOutput: () => ({
@@ -1944,8 +1939,7 @@ test('answer generation rejects a hallucinated citation ID without a recovery ca
         answerCalls++;
         return {
           parsed: {
-            claims: [{ text: 'Unsupported citation.', evidenceIds: ['E999'] }],
-            missingInformation: [],
+            answer: 'Unsupported citation.', sourceIds: ['E999'], answerStatus: 'answered',
           },
         };
       },
@@ -1967,7 +1961,7 @@ test('answer generation rejects a hallucinated citation ID without a recovery ca
     principal,
     runtime,
     models: {
-      ...models({ operation: 'retrieve', query: 'fact' }, { claims: [] }, undefined, undefined, 'workspace'),
+      ...models({ operation: 'retrieve', query: 'fact' }, { answer: 'Unsupported citation.', sourceIds: ['E999'], answerStatus: 'answered' }, undefined, undefined, 'workspace'),
       answer,
     },
   });

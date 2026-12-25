@@ -8,7 +8,7 @@ import { runAtomicSqlQuestion } from '../semantic/atomic-sql-agent.js';
 import type { AuthPrincipal } from '../../auth/auth.types.js';
 import type { RuntimeModelSnapshot } from '../../llm-admin/runtime-model.js';
 import type { StructuredSelection } from '../conversation/structured-selection.js';
-import { personnelIdPattern, type LocalPersonnel } from '../semantic/local-personnel-identity.js';
+import { fold, personnelIdPattern, type LocalPersonnel } from '../semantic/local-personnel-identity.js';
 import { createPrivacyGateway, type PrivacyGateway } from '../../privacy/privacy-gateway.js';
 import type { PrivacyPolicyConfig } from '../../privacy/privacy-policies.js';
 import {
@@ -174,6 +174,9 @@ export function rehydratePersonnelEvidence(evidence: CachedToolEvidence[], princ
         item.execution.evidence.completeness === 'incomplete' || !Number.isFinite(capturedAt) ||
         capturedAt > Date.now() + 60_000 || Date.now() - capturedAt > 30 * 60_000 || references.length > 100)
       return [];
+    const rows = (item.data as { rows?: Array<{ personnel_ref?: unknown }> } | null)?.rows;
+    if (!Array.isArray(rows) || rows.some(row => row?.personnel_ref !== undefined &&
+      !references.some(ref => ref.reference === row.personnel_ref))) return [];
     const mappings = new Map<string, string>();
     const present = new Set((JSON.stringify({ input: item.input, data: item.data, requestedScope: item.requestedScope }) ?? '').match(/⟦VALUE:STRING:[^⟧]+⟧/g) ?? []);
     for (const { reference, id } of references) {
@@ -221,6 +224,8 @@ const GraphState = Annotation.Root({
   plan: Annotation<AgentPlan | undefined>,
   pendingToolCall: Annotation<PendingToolCall | null>,
   recoveryContext: Annotation<PlannerState['recoveryContext']>,
+  boundSubjects: Annotation<string[]>,
+  entityIssue: Annotation<PlannerState['entityIssue']>,
   toolEvidence: Annotation<CachedToolEvidence[]>,
   toolResults: Annotation<ToolResult[]>,
   toolsCalled: Annotation<string[]>,
@@ -309,7 +314,7 @@ export function createLangGraphOrchestrator(deps: {
         terminationReason: state.llmCalls >= MAX_REQUEST_LLM_CALLS ? 'llm_call_limit' as const : 'planning_limit' as const };
     }
     const catalog = state.catalog.length ? state.catalog : await toolRegistry.catalog(state.principal);
-      const planned = await plan({ ...state, catalog, currentToolResults: state.toolResults,
+    const planned = await plan({ ...state, catalog, currentToolResults: state.toolResults,
       planningAttempts: state.planningAttempts });
     const assessment = planned.plan.evidenceAssessment;
     const selectedIds = new Set(assessment?.evidenceIds ?? []);
@@ -344,7 +349,29 @@ export function createLangGraphOrchestrator(deps: {
     if (pendingIntent && effectivePlan.pendingDisposition === 'resume' &&
       ['retrieve', 'registered_tool', 'sequence'].includes(effectivePlan.operation) && !effectivePlan.resolvedRequest)
       throw new Error('RESOLVED_REQUEST_REQUIRED');
-    const rawSelections = plannedToolSelections(effectivePlan, effectivePlan.resolvedRequest ?? state.plan?.resolvedRequest ?? state.message);
+    const task = effectivePlan.resolvedRequest ?? state.plan?.resolvedRequest ?? state.message;
+    const selection = effectivePlan.entitySelection;
+    const boundSubjects = state.boundSubjects?.length ? state.boundSubjects : planned.selectedEntities;
+    const rawSelections = plannedToolSelections(effectivePlan, task).flatMap(call => {
+      if (call.id !== 'sql_analytics') return [call];
+      if (!selection || selection === 'none') {
+        if (boundSubjects.length && !boundSubjects.every(ref => task.includes(ref))) return [];
+        return [call];
+      }
+      // Keep each selection inside the validated parameter and tool argument limits.
+      const refs = planned.selectedEntities;
+      if (refs.length !== boundSubjects.length || refs.some((ref, index) => ref !== boundSubjects[index])) return [];
+      const size = selection.mode === 'individual' ? 1 : 20;
+      const calls: PlannedToolSelection[] = [];
+      const description = task.replace(/⟦VALUE:STRING:[^⟧]+⟧/g, '').trim();
+      for (let i = 0; i < refs.length; i += size) {
+        const subset = refs.slice(i, i + size);
+        calls.push({ id: call.id, args: { task: description + '\nSelected subjects: ' + subset.join(' ') } });
+      }
+      if (!calls.length || calls.length + state.executionAttempts > MAX_TOOL_EXECUTIONS)
+        throw new Error('SQL_SEMANTIC_IDENTITY_PLAN_REQUIRED');
+      return calls;
+    });
     let candidates = rawSelections;
     let priorAttempts = state.attemptedToolCalls;
     const failedCall = state.lastToolFailure;
@@ -417,7 +444,7 @@ export function createLangGraphOrchestrator(deps: {
       throw new Error('INTENT_CLARIFICATION_FIELDS_REQUIRED');
     } else if (finalPlan.operation !== 'clarify' && pendingIntent) nextPending = null;
     return {
-      ...planned, pendingToolCall: nextPending, plan: finalPlan, route: finalPlan.route,
+      ...planned, boundSubjects, pendingToolCall: nextPending, plan: finalPlan, route: finalPlan.route,
       contextRelevant: finalPlan.contextRelevant,
       catalog,
       toolResults: selectedCurrentResults,
@@ -454,6 +481,8 @@ export function createLangGraphOrchestrator(deps: {
         backendTools: state.backendTools, progress: state.progress,
         audit: deps.onToolAudit, restore: (value, schema) => privacy.restoreForTool(value, schema, pendingToolCall.id === 'sql_analytics'),
         runSqlAnalytics: deps.atomicSqlAnalytics?.isReady ? (task) => runAtomicSqlQuestion({
+          selectionMode: state.plan?.entitySelection && state.plan.entitySelection !== 'none'
+            ? state.plan.entitySelection.mode : undefined,
           service: deps.atomicSqlAnalytics!, question: task, originalRequest: state.message, history: state.history,
           runtime: state.runtime.planner, requestId: state.requestId, signal: state.signal, privacy,
           principal: state.principal,
@@ -578,13 +607,18 @@ export function createLangGraphOrchestrator(deps: {
       evidence?.authorization === 'authorized' && evidence.completeness === 'complete' &&
       evidence.intentSatisfied === true && evidence.answerVerified === 'verified' &&
       state.executionAttempts === 1 && state.plan?.operation === 'registered_tool';
+    // A second SQL generation cannot fetch another page of this bounded read.
+    const cappedDetail = state.executionAttempts === 1 && state.toolResults.length === 1 &&
+      state.plan?.operation === 'registered_tool' && latest?.name === 'sql_analytics' &&
+      evidence?.reason === 'possible_row_truncation' && evidence.authorization === 'authorized' &&
+      latest.execution?.status === 'completed' && Boolean((latest.result as { recordOutputs?: unknown })?.recordOutputs);
     const needsAgent = (completedReadOnly && !verifiedCoverage) || state.lastToolFailure !== undefined ||
       latest?.execution?.evidence.completeness === 'incomplete' || latest?.sourceLimitations?.length ||
       state.recoveryContext?.category === 'DOCUMENT_SEARCH_RETURNED_NO_HITS';
     const destination = state.terminationReason || state.executionAttempts >= MAX_TOOL_EXECUTIONS
       ? 'answer_provider'
       : state.pendingSelections.length ? 'tool_executor'
-        : needsAgent && state.planningAttempts < MAX_PLANNING_ITERATIONS && state.llmCalls < MAX_REQUEST_LLM_CALLS - 3 && !state.signal.aborted
+        : !cappedDetail && needsAgent && state.planningAttempts < MAX_PLANNING_ITERATIONS && state.llmCalls < MAX_REQUEST_LLM_CALLS - 3 && !state.signal.aborted
           ? 'agent' : 'answer_provider';
     console.info(JSON.stringify({ event: 'agent_graph_transition', from: 'tool_executor', to: destination,
       requestId: state.requestId, planningIteration: state.planningAttempts, executionAttempts: state.executionAttempts, llmCalls: state.llmCalls }));
@@ -664,8 +698,24 @@ export function createLangGraphOrchestrator(deps: {
         privacy.setDestination(deps.runtime.router);
         const safeToolEvidence = rehydratePersonnelEvidence(input.toolEvidence ?? [], deps.principal, privacy, directory);
         if (input.signal.aborted) throw new Error('SQL_QUERY_CANCELLED');
+        let entityIssue: PlannerState['entityIssue'];
+        const message = directory.length ? privacy.protectIdentityText(input.message).replace(/⟦VALUE:STRING:[^⟧]+⟧/g, token => {
+          const mention = privacy.getPersonnelReference(token);
+          if (!mention || input.message.includes(token)) {
+            entityIssue = 'invalid';
+            return '[REDACTED]';
+          }
+          const normalized = fold(mention.name);
+          const matches = directory.filter(person => fold(person.name) === normalized);
+          if (matches.length !== 1) {
+            entityIssue = matches.length ? 'ambiguous' : 'missing';
+            return token;
+          }
+          const person = matches[0]!;
+          return privacy.protectIdentity(person.name, person.id);
+        }) : input.message;
         const state = await graph.invoke({
-          message: input.message,
+          message, entityIssue, boundSubjects: [],
           history: input.history,
           memories: input.memories ?? [],
           previousSelection: input.previousSelection,

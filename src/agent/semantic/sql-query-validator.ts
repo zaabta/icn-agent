@@ -1,6 +1,7 @@
 import { deriveSqlSemanticContract, type SqlSemanticContract } from './sql-semantic-contract.js';
 import { describeExecutionShape, type SqlExecutionShape } from './execution-provenance.js';
 import { parse } from 'libpg-query';
+import { personnelIdPattern } from './local-personnel-identity.js';
 import { ATOMIC_SQL_RELATIONS, ATOMIC_SQL_SCHEMA } from './atomic-sql-business-context.js';
 
 export type SqlRelation = {
@@ -133,6 +134,17 @@ export async function validateAtomicSql(
   const root = parsed.stmts[0]?.stmt;
   if (!record(root) || Object.keys(root).length !== 1 || !root.SelectStmt) fail('SQL_SELECT_REQUIRED');
 
+  // UUID casts are not a general SQL capability. Authorize the exact AST node
+  // only when it binds a granted UUID to its direct protected identity column.
+  const pendingUuidCasts = new Set<Node>();
+  const uuidParameterCast = (value: unknown): Node | undefined => {
+    const cast = oneNode(value);
+    return cast?.[0] === 'TypeCast' && typeName(cast[1].typeName) === 'uuid' &&
+      oneNode(cast[1].arg)?.[0] === 'ParamRef' ? cast[1] : undefined;
+  };
+  const directIdentityParameter = (value: unknown) =>
+    oneNode(value)?.[0] === 'ParamRef' ? oneNode(value)![1] : uuidParameterCast(value)?.arg.ParamRef;
+
   if (identity?.include && identity.ids.length) {
     const select = root.SelectStmt;
     const where = oneNode(select.whereClause);
@@ -145,11 +157,11 @@ export async function validateAtomicSql(
     for (const arg of args) {
       const expr = oneNode(arg);
       if (expr?.[0] !== 'A_Expr' || operatorName(expr[1]) !== '=' || !expr[1].lexpr?.ColumnRef ||
-          !expr[1].rexpr?.ParamRef) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
+          !directIdentityParameter(expr[1].rexpr)) fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
       const fields = expr[1].lexpr.ColumnRef.fields;
       const alias = select.fromClause[0].RangeVar.alias?.aliasname ?? 'personnel';
       if (fields?.length !== 2 || fields[0]?.String?.sval !== alias || fields[1]?.String?.sval !== 'id') fail('SQL_PERSONAL_FILTER_NOT_ALLOWED');
-      indices.push(expr[1].rexpr.ParamRef.number);
+      indices.push(directIdentityParameter(expr[1].rexpr).number);
     }
     if (new Set(indices).size !== identity.ids.length || parameters.length !== identity.ids.length ||
         indices.some(index => !identity.ids.includes(parameters[index - 1] ?? '')) ||
@@ -377,6 +389,7 @@ export async function validateAtomicSql(
   };
 
   const rootSource = validateSelect(root.SelectStmt, { aliases: new Map(), ctes: new Map(), usingColumns: new Set() }, 0, true, true);
+  if (pendingUuidCasts.size) fail('SQL_CAST_NOT_ALLOWED');
   if (usedParams.size !== parameters.length || [...usedParams].some((index) => !usedParams.has(index))) fail('SQL_PARAMETER_COUNT_MISMATCH');
   for (let i = 1; i <= parameters.length; i++) if (!usedParams.has(i)) fail('SQL_PARAMETER_COUNT_MISMATCH');
   const targetList = root.SelectStmt.targetList as any[];
@@ -588,7 +601,17 @@ export async function validateAtomicSql(
       const index = leftRef && rightParam ? rightParam : rightRef && leftParam ? leftParam : undefined;
       const origin = ref?.source.directColumns?.get(ref.column);
       const id = index ? parameters[index - 1] : undefined;
-      if (origin === authorized.column && typeof id === 'string' && authorized.ids.includes(id)) return false;
+      if (origin === authorized.column && typeof id === 'string' && authorized.ids.includes(id)) {
+        const cast = uuidParameterCast(leftRef && rightParam ? node[1].rexpr : node[1].lexpr);
+        if (cast) {
+          const parts = authorized.column.split('.');
+          const column = schema[parts.slice(0, 2).join('.')]?.columns[parts[2]!];
+          if (column?.type !== 'uuid' || column.classification !== 'PERSONAL' || column.selectable ||
+              !personnelIdPattern.test(id)) return true;
+          pendingUuidCasts.delete(cast);
+        }
+        return false;
+      }
     }
     if (node?.[0] === 'A_Expr' && operatorName(node[1]) === '<=' && authorized?.include) {
       const rank = directReference(node[1].lexpr, scope);
@@ -860,6 +883,10 @@ export async function validateAtomicSql(
   }
   function validateCast(node: Node) {
     const type = typeName(node.typeName);
+    if (type === 'uuid' && oneNode(node.arg)?.[0] === 'ParamRef') {
+      pendingUuidCasts.add(node);
+      return;
+    }
     if (!TYPES.has(type)) fail('SQL_CAST_NOT_ALLOWED');
   }
   function functionName(node: Node) {
@@ -926,7 +953,7 @@ export async function describeAtomicSqlStructure(sql: string): Promise<SqlStruct
         else if (operator) operators.add('other');
       } else if (key === 'TypeCast' && record(child)) {
         const type = (child.typeName?.names ?? []).map(str).filter(Boolean).at(-1)?.toLowerCase();
-        if (type && TYPES.has(type)) casts.add(type);
+        if (type && (TYPES.has(type) || type === 'uuid')) casts.add(type);
         else if (type) casts.add('other');
       }
       else if (key === 'ColumnRef' && record(child)) {

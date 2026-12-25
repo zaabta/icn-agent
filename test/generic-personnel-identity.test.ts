@@ -104,6 +104,7 @@ test('generic semantic plan filters an opaque authorized identity and keeps its 
   const result = await attempt.promise;
   assert.equal(executions, 1);
   assert.deepEqual(executionIdentity.ids, [personId]);
+  assert.match(attempt.payloads.at(-1)!, /bound_single/);
   assert.deepEqual(result.rows, [{ hours: '42' }]);
   assert.ok(attempt.payloads.every(payload => !payload.includes(personName) && !payload.includes(personId)));
 });
@@ -130,6 +131,11 @@ test('generic identity ranking enriches rows locally and masks display names bef
   });
   const result = await attempt.promise;
   assert.equal(executionIdentity.include, true);
+  const review = attempt.payloads.at(-1)!;
+  assert.match(review, /compiledOperation/);
+  assert.match(review, /local after execution/);
+  assert.match(review, /cutoffParameter/);
+  assert.doesNotMatch(review, /bound_single/);
   assert.equal(result.rows.length, 2);
   assert.equal(result.rowCount, 2);
   assert.deepEqual(result.provenance, { executionId: 'preserved' });
@@ -259,5 +265,140 @@ test('identity authorization never queries membership data through either Prisma
   } finally {
     if (previousTenant === undefined) delete process.env.ICN_PERSONNEL_FM_TENANT_ID;
     else process.env.ICN_PERSONNEL_FM_TENANT_ID = previousTenant;
+  }
+});
+
+test('an authorized compiled ranking with the wrong direction still requires independent approval', async () => {
+  let reviews = 0;
+  let executions = 0;
+  await assert.rejects(runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
+    service: service(() => { executions++; }),
+    question: 'Show the highest overtime total for 2026.',
+    originalRequest: 'Who worked the most overtime in 2026?',
+    history: [], runtime, requestId: 'generic-identity-test', signal: new AbortController().signal,
+    privacy: createPrivacyGateway(),
+    model: { withStructuredOutput: () => ({ invoke: async (messages: unknown[]) => {
+      if (!JSON.stringify(messages).includes('compiledOperation')) return { parsed: {
+        planJson: JSON.stringify({ ...planWithIdentity(undefined, true), top: 1, direction: 'asc' }),
+      } };
+      reviews++;
+      const payload = JSON.stringify(messages);
+      assert.match(payload, /most overtime/);
+      assert.match(payload, /ASC/);
+      assert.match(payload, /local after execution/);
+      return { parsed: { decision: 'reject', resultScope: 'unknown', issueCodes: ['wrong_direction'], repairGuidance: null } };
+    } }) },
+  }), /SQL_SEMANTIC_IDENTITY_PLAN_REQUIRED/);
+  assert.equal(reviews, 1);
+  assert.equal(executions, 0);
+});
+
+test('semantic repair recompiles, reauthorizes and reviews a corrected ranking once', async () => {
+  let plans = 0, reviews = 0, executions = 0;
+  const result = await runAtomicSqlQuestion({
+    principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
+    service: service(identity => {
+      assert.ok(identity);
+      executions++;
+      return { rows: [], columns: [], rowCount: 0 };
+    }),
+    question: 'Who worked the most overtime in 2026?', history: [], runtime,
+    requestId: 'generic-identity-test', signal: new AbortController().signal, privacy: createPrivacyGateway(),
+    model: { withStructuredOutput: () => ({ invoke: async (messages: unknown[]) => {
+      const payload = JSON.stringify(messages);
+      assert.doesNotMatch(payload, new RegExp(personId));
+      assert.match(payload, /most overtime/);
+      if (!payload.includes('compiledOperation')) {
+        plans++;
+        if (plans === 2) assert.match(payload, /wrong_direction/);
+        return { parsed: { planJson: JSON.stringify({ ...planWithIdentity(undefined, true),
+          top: 1, direction: plans === 1 ? 'asc' : 'desc' }) } };
+      }
+      reviews++;
+      assert.match(payload, reviews === 1 ? /ASC/ : /DESC/);
+      return { parsed: { decision: reviews === 1 ? 'reject' : 'accept', resultScope: 'requested_top_n',
+        issueCodes: reviews === 1 ? ['wrong_direction'] : [], repairGuidance: null } };
+    } }) },
+  });
+  assert.deepEqual([plans, reviews, executions, result.rowCount], [2, 2, 1, 0]);
+});
+
+test('compiler repair preserves scope and stops on duplicates, scope drift or protected columns', async () => {
+  const base = planWithIdentity(undefined, true);
+  const question = 'List personnel totals for 2026';
+  for (const scenario of ['valid', 'repeat', 'drift', 'protected', 'unsupported', 'schema']) {
+    let plans = 0, executions = 0;
+    const attempt = run({ question, service: service(() => {
+      executions++;
+      return { rows: [], columns: [], rowCount: 0 };
+    }), plan: () => {
+      plans++;
+      if (scenario === 'protected') return { ...base, dimensions: [base.identity.column] };
+      if (scenario === 'unsupported') return { ...base, top: 1, periodComparison: {
+        firstLabel: 'A', secondLabel: 'B', firstFilters: base.filters, secondFilters: base.filters,
+      } };
+      if (scenario === 'schema' && plans === 1) return { ...base, top: 'invalid' };
+      if (plans === 1 || scenario === 'repeat') return { ...base, direction: 'desc' };
+      return scenario === 'drift' ? { ...base, filters: [] } : base;
+    } });
+    const success = scenario === 'valid' || scenario === 'schema';
+    if (success) await attempt.promise;
+    else await assert.rejects(attempt.promise, /SQL_SEMANTIC_(IDENTITY_PLAN_REQUIRED|PLAN_INVALID)/);
+    assert.equal(plans, ['protected', 'unsupported'].includes(scenario) ? 1 : 2, scenario);
+    assert.equal(executions, success ? 1 : 0, scenario);
+    if (scenario === 'valid') assert.match(attempt.payloads[1]!, /compiler/);
+  }
+});
+
+test('repair can remove a redundant row threshold but cannot change its bound or the period', async () => {
+  const { source, measure, filters, identity } = planWithIdentity(undefined, true);
+  for (const change of ['none', 'threshold', 'period']) {
+    let plans = 0, executions = 0;
+    const attempt = run({
+      question: 'How many people worked more than 50 overtime hours in 2026?',
+      service: service(() => {
+        executions++;
+        return { columns: [{ name: 'personnel_count', type: 'integer' }], rows: [{ personnel_count: 0 }], rowCount: 1 };
+      }),
+      plan: () => {
+        plans++;
+        return { source, dimensions: [], measure, top: null, cohort: { key: identity.column },
+          having: { operator: '>', value: plans === 2 && change === 'threshold' ? '60' : '50' },
+          filters: plans === 1 ? [...filters, { column: measure.column, operator: '>', value: '50' }]
+            : change === 'period' ? [] : filters };
+      },
+    });
+    if (change === 'none') assert.equal((await attempt.promise).rows[0]?.personnel_count, 0);
+    else await assert.rejects(attempt.promise, /SQL_SEMANTIC_PLAN_INVALID/);
+    assert.equal(plans, 2);
+    assert.equal(executions, change === 'none' ? 1 : 0);
+  }
+});
+
+test('mixed security rejection, cancellation and exhausted model budget never run a repair call', async () => {
+  for (const scenario of ['security', 'cancel', 'budget']) {
+    let plans = 0, reviews = 0, executions = 0, calls = 0;
+    const controller = new AbortController();
+    await assert.rejects(runAtomicSqlQuestion({
+      principal: { tenantId: 'tenant-test', userId: 'user-test', authMethod: 'jwt' },
+      service: service(() => { executions++; }),
+      question: 'Who worked the most overtime in 2026?', history: [], runtime,
+      requestId: 'generic-identity-test', signal: controller.signal, privacy: createPrivacyGateway(),
+      consumeLlmCall: () => { if (++calls > 2 && scenario === 'budget') throw new Error('MODEL_BUDGET_EXHAUSTED'); },
+      model: { withStructuredOutput: () => ({ invoke: async (messages: unknown[]) => {
+        if (!JSON.stringify(messages).includes('compiledOperation')) {
+          plans++;
+          return { parsed: { planJson: JSON.stringify({ ...planWithIdentity(undefined, true), top: 1, direction: 'asc' }) } };
+        }
+        reviews++;
+        if (scenario === 'cancel') controller.abort();
+        return { parsed: { decision: 'reject', resultScope: 'unknown',
+          issueCodes: scenario === 'security' ? ['wrong_direction', 'unauthorized_identity'] : ['wrong_direction'],
+          repairGuidance: null } };
+      } }) },
+    }), scenario === 'security' ? /SQL_SEMANTIC_IDENTITY_PLAN_REQUIRED/ :
+      scenario === 'budget' ? /MODEL_BUDGET_EXHAUSTED/ : /abort|cancel/i);
+    assert.deepEqual([plans, reviews, executions], [1, 1, 0]);
   }
 });

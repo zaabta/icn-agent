@@ -330,6 +330,10 @@ export class AtomicSqlAnalyticsService implements OnModuleInit, OnModuleDestroy 
         const ids = [...new Set(normalizedRows.map(row => row[identity.outputAlias]).filter((id): id is string => typeof id === 'string'))];
         if (identity.ids.length && (ids.length !== identity.ids.length || normalizedRows.length !== ids.length ||
             ids.some(id => !identity.ids.includes(id)))) throw new Error('SQL_SEMANTIC_IDENTITY_ENRICHMENT_FAILED');
+        if (identity.ids.length) {
+          const positions = new Map(identity.ids.map((id, index) => [id, index]));
+          normalizedRows.sort((a, b) => positions.get(String(a[identity.outputAlias]))! - positions.get(String(b[identity.outputAlias]))!);
+        }
         if (ids.some(id => !snapshot || typeof names?.get(id) !== 'string')) throw new Error('SQL_SEMANTIC_IDENTITY_ENRICHMENT_FAILED');
         for (const row of normalizedRows) {
           const id = String(row[identity.outputAlias]);

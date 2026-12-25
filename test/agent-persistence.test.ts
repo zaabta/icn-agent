@@ -80,8 +80,14 @@ test('SQL analytics evidence is validated before persistence and restored for fo
     assert.deepEqual(service.parseToolEvidence([evidence]), []);
 
     config.semanticDatabaseUrl = 'postgresql://readonly@localhost/atomic_ai_test';
-    await service.persistToolEvidence('conversation', { tenantId: 'tenant', userId: 'user' }, [evidence]);
-    assert.deepEqual(saved, [evidence]);
+    assert.deepEqual(service.parseToolEvidence([evidence]), [], 'unscoped SQL evidence is never authorized');
+    const scope = { tenantId: 'tenant', userId: 'user' };
+    const authorized = { ...evidence, scope, execution: { status: 'completed', evidence: {
+      authorization: 'authorized', execution: 'completed', completeness: 'complete',
+      intentSatisfied: false, answerVerified: 'unverified', reason: 'all_matching_rows_returned',
+    } } };
+    await service.persistToolEvidence('conversation', scope, [authorized]);
+    assert.deepEqual(saved, [authorized]);
   } finally {
     config.semanticDatabaseUrl = originalUrl;
   }

@@ -1,3 +1,5 @@
+import './unit-network.mjs';
+import { AtomicCookieCredentialAdapter } from '../src/agent/tools/custom-tool-credential-adapters.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
@@ -57,7 +59,7 @@ test('Atomic email/password login parses the JWT response and captures its rotat
   );
 });
 
-test('Atomic connect encrypts a tenant/user/profile session and disconnect only removes that user', async () => {
+test('Atomic connect encrypts a tenant/user/profile session and disconnect only removes that user', async (t) => {
   const restore = setAtomicEnv();
   let stored: any;
   let deletedWhere: any;
@@ -81,14 +83,12 @@ test('Atomic connect encrypts a tenant/user/profile session and disconnect only 
     },
   };
   try {
+    t.mock.method(AtomicCookieCredentialAdapter.prototype, 'login', async (_profile: any, email: string, password: string) => {
+      assert.equal(email, 'person@example.com');
+      assert.equal(password, 'never-store-this');
+      return { accessToken: 'atomic-access-token', refreshToken: 'atomic-refresh-cookie', expiresIn: 900 };
+    });
     const tools = new BackendTools(db as any);
-    (tools as any).atomicCredentials = {
-      login: async (_profile: any, email: string, password: string) => {
-        assert.equal(email, 'person@example.com');
-        assert.equal(password, 'never-store-this');
-        return { accessToken: 'atomic-access-token', refreshToken: 'atomic-refresh-cookie', expiresIn: 900 };
-      },
-    };
     const status = await tools.connectAtomicUserCredential(
       'atomic',
       'person@example.com',
@@ -133,7 +133,7 @@ test('Atomic connect encrypts a tenant/user/profile session and disconnect only 
     );
     const restartedTools = new BackendTools(db as any);
     assert.equal(
-      await (restartedTools as any).refreshConnectionCredential(stored, false, 'tenant-a'),
+      await restartedTools['credentialResolver'].refresh(stored, false, 'tenant-a'),
       'atomic-access-token',
     );
     assert.equal(stored.refreshTokenCiphertext, null);
@@ -206,9 +206,12 @@ test('Atomic PER_USER execution queries only the caller session and never falls 
   });
 });
 
-test('Atomic bad-password responses are sanitized and do not create credentials', async () => {
+test('Atomic bad-password responses are sanitized and do not create credentials', async (t) => {
   const restore = setAtomicEnv();
   let upserts = 0;
+  t.mock.method(AtomicCookieCredentialAdapter.prototype, 'login', async () => {
+    throw new CustomToolError('CONNECTION_AUTHENTICATION_FAILED', 401);
+  });
   const tools = new BackendTools({
     customToolConnectionProfile: { findUnique: async () => atomicProfile },
     customToolConnectionCredential: {
@@ -217,11 +220,6 @@ test('Atomic bad-password responses are sanitized and do not create credentials'
       },
     },
   } as any);
-  (tools as any).atomicCredentials = {
-    login: async () => {
-      throw new CustomToolError('CONNECTION_AUTHENTICATION_FAILED', 401);
-    },
-  };
   try {
     await assert.rejects(
       tools.connectAtomicUserCredential('atomic', 'person@example.com', 'wrong-password', principal()),
@@ -238,20 +236,18 @@ test('Atomic bad-password responses are sanitized and do not create credentials'
   }
 });
 
-test('Atomic connect rejects disabled or non-Atomic database profiles', async () => {
+test('Atomic connect rejects disabled or non-Atomic database profiles', async (t) => {
   const restore = setAtomicEnv();
   let logins = 0;
   const otherOrigin = { ...atomicProfile, authStrategy: 'NONE' };
+  t.mock.method(AtomicCookieCredentialAdapter.prototype, 'login', async () => {
+    logins++;
+    throw new Error('unexpected login');
+  });
   const tools = new BackendTools({
     customToolConnectionProfile: { findUnique: async () => otherOrigin },
     customToolConnectionCredential: { upsert: async () => undefined },
   } as any);
-  (tools as any).atomicCredentials = {
-    login: async () => {
-      logins++;
-      return {};
-    },
-  };
   try {
     await assert.rejects(
       tools.connectAtomicUserCredential('atomic', 'person@example.com', 'valid-password', principal()),
@@ -267,11 +263,15 @@ test('Atomic connect rejects disabled or non-Atomic database profiles', async ()
   }
 });
 
-test('Atomic local login uses the database profile approval and is blocked in production', async () => {
+test('Atomic local login uses the database profile approval and is blocked in production', async (t) => {
   const restore = setAtomicEnv();
   process.env.NODE_ENV = 'development';
   const localProfile = { ...atomicProfile, baseUrl: 'http://localhost:3000/', allowLocalHttp: true };
   let saved: any;
+  t.mock.method(AtomicCookieCredentialAdapter.prototype, 'login', async (profile: any) => {
+    assert.equal(profile.loopbackOnly, true);
+    return { accessToken: 'access-token', refreshToken: 'refresh-cookie', expiresIn: 900 };
+  });
   const tools = new BackendTools({
     customToolConnectionProfile: { findUnique: async () => localProfile },
     customToolConnectionCredential: {
@@ -279,12 +279,6 @@ test('Atomic local login uses the database profile approval and is blocked in pr
       findUnique: async () => saved,
     },
   } as any);
-  (tools as any).atomicCredentials = {
-    login: async (profile: any) => {
-      assert.equal(profile.loopbackOnly, true);
-      return { accessToken: 'access-token', refreshToken: 'refresh-cookie', expiresIn: 900 };
-    },
-  };
   try {
     const result = await tools.connectAtomicUserCredential('atomic', 'person@example.com', 'valid-password', principal());
     assert.equal(result.connected, true);
@@ -298,7 +292,7 @@ test('Atomic local login uses the database profile approval and is blocked in pr
   }
 });
 
-test('expired Atomic refresh sessions are marked expired after refresh rejection', async () => {
+test('expired Atomic refresh sessions are marked expired after refresh rejection', async (t) => {
   const restore = setAtomicEnv();
   const encryptedRefresh = encryptCredential('atomic-refresh-cookie');
   const row: any = {
@@ -328,15 +322,13 @@ test('expired Atomic refresh sessions are marked expired after refresh rejection
     },
     customToolConnectionProfile: { findUnique: async () => atomicProfile },
   };
+  t.mock.method(AtomicCookieCredentialAdapter.prototype, 'refresh', async () => {
+    throw new CustomToolError('CONNECTION_AUTHENTICATION_FAILED', 401);
+  });
   const tools = new BackendTools(db as any);
-  (tools as any).atomicCredentials = {
-    refresh: async () => {
-      throw new CustomToolError('CONNECTION_AUTHENTICATION_FAILED', 401);
-    },
-  };
   try {
     await assert.rejects(
-      (tools as any).refreshConnectionCredential(row, false, 'tenant-a'),
+      tools['credentialResolver'].refresh(row, false, 'tenant-a'),
       /CONNECTION_AUTHENTICATION_FAILED/,
     );
     assert.equal(row.authStatus, 'EXPIRED');

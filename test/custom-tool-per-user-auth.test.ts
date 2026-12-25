@@ -1,3 +1,6 @@
+import './unit-network.mjs';
+import type { PrismaService } from '../src/prisma/prisma.service.js';
+import { OAuth2RefreshCredentialAdapter } from '../src/agent/tools/custom-tool-credential-adapters.js';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { BackendTools } from '../src/agent/tools/backend-tools.js';
@@ -73,7 +76,7 @@ test('per-user connection writes are scoped by tenant and user and return metada
   }
 });
 
-test('expired per-user OAuth credentials rotate under the refresh lease', async () => {
+test('expired per-user OAuth credentials rotate under the refresh lease', async (t) => {
   const previousKey = process.env.LLM_CREDENTIALS_ENCRYPTION_KEY;
   process.env.LLM_CREDENTIALS_ENCRYPTION_KEY = Buffer.alloc(32, 5).toString('base64');
   const oldAccess = encryptCredential('expired-access-token');
@@ -129,19 +132,17 @@ test('expired per-user OAuth credentials rotate under the refresh lease', async 
     },
   };
   try {
+    t.mock.method(OAuth2RefreshCredentialAdapter.prototype, 'refresh', async (_profile: any, refresh: string) => {
+      assert.equal(refresh, 'old-refresh-token');
+      return {
+        accessToken: 'rotated-access-token',
+        refreshToken: 'rotated-refresh-token',
+        expiresIn: 3600,
+      };
+    });
     const tools = new BackendTools(db as any);
-    (tools as any).oauthCredentials = {
-      refresh: async (_profile: any, refresh: string) => {
-        assert.equal(refresh, 'old-refresh-token');
-        return {
-          accessToken: 'rotated-access-token',
-          refreshToken: 'rotated-refresh-token',
-          expiresIn: 3600,
-        };
-      },
-    };
     assert.equal(
-      await (tools as any).refreshConnectionCredential(row, false, 'tenant-a'),
+      await tools['credentialResolver'].refresh(row, false, 'tenant-a'),
       'rotated-access-token',
     );
     assert.equal(row.credentialVersion, 2);
@@ -172,7 +173,7 @@ test('revoked credential sessions fail closed and legacy auth fields infer SHARE
     },
   } as any);
   await assert.rejects(
-    (tools as any).refreshConnectionCredential(
+    tools['credentialResolver'].refresh(
       {
         id: 'credential',
         tenantId: 'tenant-a',
@@ -184,10 +185,26 @@ test('revoked credential sessions fail closed and legacy auth fields infer SHARE
     ),
     /CONNECTION_AUTHENTICATION_FAILED/,
   );
-  assert.equal((tools as any).toolAuthScope({ authSecretId: 'legacy-secret' }), 'SHARED');
+  assert.equal(tools['customTools']['scope']({ authSecretId: 'legacy-secret' }), 'SHARED');
   assert.equal(
-    (tools as any).toolAuthScope({ connectionCredentialId: 'legacy-shared-credential' }),
+    tools['customTools']['scope']({ connectionCredentialId: 'legacy-shared-credential' }),
     'SHARED',
   );
-  assert.equal((tools as any).toolAuthScope({}), 'NONE');
+  assert.equal(tools['customTools']['scope']({}), 'NONE');
+});
+
+test('refresh rejects a changed user or tenant before decrypting or claiming an active session', async () => {
+  const initial = { id: 'session', tenantId: 'tenant-a', userId: 'user-a', credentialVersion: 1 };
+  for (const change of [{ userId: 'user-b' }, { tenantId: 'tenant-b' }]) {
+    const tools = new BackendTools({
+      customToolConnectionCredential: {
+        findUnique: async () => ({
+          ...initial, ...change, authStatus: 'ACTIVE', tokenExpiresAt: new Date(0),
+        }),
+        updateMany: async () => assert.fail('foreign session must never be claimed'),
+      },
+    } as unknown as PrismaService);
+    await assert.rejects(tools['credentialResolver'].refresh(initial, true, initial.tenantId),
+      /CONNECTION_AUTHENTICATION_FAILED/);
+  }
 });
